@@ -175,16 +175,17 @@ fn build_ui(app: &Application) {
                 let (mut prev_sx, mut prev_sy) = state.camera.world_to_screen(first.pos, vw, vh);
 
                 if len == 1 {
-                    let line_width = (stroke.base_width
-                        * state.camera.zoom
-                        * (0.2 + 1.3 * first.pressure as f64))
-                        .clamp(0.5, max_line_width);
+                    let raw_width =
+                        stroke.base_width * state.camera.zoom * (0.2 + 1.3 * first.pressure as f64);
+                    let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
+                    let line_width = raw_width.clamp(0.5, max_line_width);
                     let pad = line_width * 0.6 + 4.0;
                     if prev_sx >= -pad
                         && prev_sx <= vw + pad
                         && prev_sy >= -pad
                         && prev_sy <= vh + pad
                     {
+                        cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
                         cr.set_line_width(line_width);
                         cr.arc(
                             prev_sx,
@@ -202,15 +203,17 @@ fn build_ui(app: &Application) {
                 let draw_clipped_segment =
                     |x0: f64, y0: f64, x1: f64, y1: f64, p0: f32, p1: f32| {
                         let avg_pressure = (p0 + p1) * 0.5;
-                        let line_width = (stroke.base_width
+                        let raw_width = stroke.base_width
                             * state.camera.zoom
-                            * (0.2 + 1.3 * avg_pressure as f64))
-                            .clamp(0.5, max_line_width);
+                            * (0.2 + 1.3 * avg_pressure as f64);
+                        let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
+                        let line_width = raw_width.clamp(0.5, max_line_width);
                         let pad = line_width * 0.6 + 4.0;
 
                         if let Some(((cx0, cy0), (cx1, cy1))) =
                             clip_segment_to_rect(x0, y0, x1, y1, -pad, -pad, vw + pad, vh + pad)
                         {
+                            cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
                             cr.set_line_width(line_width);
                             cr.move_to(cx0, cy0);
                             cr.line_to(cx1, cy1);
@@ -259,15 +262,9 @@ fn build_ui(app: &Application) {
                     StrokeLod::DotHint => {
                         if let Some(bbox) = stroke.bounds {
                             let center_world = bbox.center();
-                            let s_pt = world_to_camera_relative(center_world, &state.camera);
+                            let (sx, sy) = state.camera.world_to_screen(center_world, vw, vh);
                             cr.set_source_rgba(0.25, 0.45, 0.75, 0.55);
-                            cr.arc(
-                                s_pt.x as f64,
-                                s_pt.y as f64,
-                                1.8,
-                                0.0,
-                                std::f64::consts::PI * 2.0,
-                            );
+                            cr.arc(sx, sy, 1.8, 0.0, std::f64::consts::PI * 2.0);
                             let _ = cr.fill();
                         }
                     }
