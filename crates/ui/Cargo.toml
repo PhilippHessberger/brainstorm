@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 brainstorm-core = { path = "../core" }
 brainstorm-renderer = { path = "../renderer" }
+brainstorm-net = { path = "../net" }
 gtk4 = { workspace = true }
 libloading = { workspace = true }
 glow = { workspace = true }

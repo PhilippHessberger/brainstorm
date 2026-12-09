@@ -75,6 +75,7 @@ pub struct GpuRenderer {
     pub instances: Vec<CapsuleInstance>,
     pub poly_verts: Vec<PolyVertex>,
     queried_entries: Vec<(u64, usize)>,
+    remote_cursor: Option<(WorldPoint, [f32; 3])>,
 }
 
 struct GridUniforms {
@@ -382,7 +383,12 @@ impl GpuRenderer {
             instances: Vec::new(),
             poly_verts: Vec::new(),
             queried_entries: Vec::new(),
+            remote_cursor: None,
         })
+    }
+
+    pub fn set_remote_cursor(&mut self, cursor: Option<(WorldPoint, [f32; 3])>) {
+        self.remote_cursor = cursor;
     }
 
     pub fn upload_decoded_texture(&mut self, asset_id: u64, page_index: u32, img: &DecodedImage) {
@@ -1240,6 +1246,36 @@ impl GpuRenderer {
                                 color: handle_fill,
                             });
                         }
+                    }
+                }
+            }
+
+            // Remote-Cursor in der Hauptansicht
+            if !is_overview {
+                if let Some((pos, [r, g, b])) = self.remote_cursor {
+                    let (sx, sy) = camera.world_to_screen(pos, logical_w, logical_h);
+                    if sx.is_finite()
+                        && sy.is_finite()
+                        && sx >= -16.0
+                        && sx <= logical_w + 16.0
+                        && sy >= -16.0
+                        && sy <= logical_h + 16.0
+                    {
+                        let p = [sx as f32, sy as f32];
+                        self.instances.push(CapsuleInstance {
+                            p0: p,
+                            p1: p,
+                            r0: 7.0,
+                            r1: 7.0,
+                            color: [r, g, b, 0.9],
+                        });
+                        self.instances.push(CapsuleInstance {
+                            p0: p,
+                            p1: p,
+                            r0: 3.0,
+                            r1: 3.0,
+                            color: [1.0, 1.0, 1.0, 0.95],
+                        });
                     }
                 }
             }

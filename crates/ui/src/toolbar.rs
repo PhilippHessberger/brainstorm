@@ -33,6 +33,7 @@ pub enum ToolItemId {
     Theme,
     Fullscreen,
     Debug,
+    Network,
 }
 
 impl ToolItemId {
@@ -63,6 +64,7 @@ impl ToolItemId {
             Self::Theme => "Theme".to_string(),
             Self::Fullscreen => "Fullscreen".to_string(),
             Self::Debug => "Debug".to_string(),
+            Self::Network => "Network".to_string(),
         }
     }
 
@@ -103,6 +105,7 @@ impl ToolItemId {
             "Theme" => Some(Self::Theme),
             "Fullscreen" => Some(Self::Fullscreen),
             "Debug" => Some(Self::Debug),
+            "Network" => Some(Self::Network),
             _ => None,
         }
     }
@@ -249,6 +252,7 @@ impl Default for ToolbarLayout {
                 ToolItemId::Theme,
                 ToolItemId::Fullscreen,
                 ToolItemId::Debug,
+                ToolItemId::Network,
             ],
         );
 
@@ -635,11 +639,35 @@ impl ToolbarLayout {
         }
     }
 
+    pub fn ensure_item_in_last_toolbar(&mut self, item: ToolItemId) {
+        let already_present = self
+            .toolbars
+            .iter()
+            .any(|tb| tb.cells.iter().any(|c| c.item == item))
+            || self.hidden_items.contains(&item);
+        if already_present {
+            return;
+        }
+        if let Some(last_tb) = self.toolbars.last_mut() {
+            let occupied: HashSet<HexCoord> = last_tb.cells.iter().map(|c| c.coord).collect();
+            let reserved = Some(drag_handle_slot(last_tb));
+            let coord = if let Some(anchor) = last_tb.cells.last().map(|c| c.coord) {
+                nearest_free_neighbor(anchor, &occupied, reserved)
+            } else {
+                HexCoord::new(0, 0)
+            };
+            last_tb.cells.push(HexCell { coord, item });
+            Self::normalize_toolbar(last_tb);
+        }
+    }
+
     pub fn load_or_default() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
+        let mut layout = match Self::config_path() {
+            Some(path) => Self::load_from_path(&path),
+            None => Self::default(),
         };
-        Self::load_from_path(&path)
+        layout.ensure_item_in_last_toolbar(ToolItemId::Network);
+        layout
     }
 
     pub fn save(&self) {
@@ -1109,5 +1137,42 @@ mod tests {
         let handle = drag_handle_slot(&tb);
         assert_eq!(handle, HexCoord::new(1, 0));
         assert!(hex_neighbors(HexCoord::new(2, 0)).contains(&handle));
+    }
+
+    #[test]
+    fn network_item_token_and_migration_into_last_toolbar() {
+        assert_eq!(ToolItemId::Network.as_token(), "Network");
+        assert_eq!(ToolItemId::from_token("Network"), Some(ToolItemId::Network));
+
+        let def = ToolbarLayout::default();
+        assert_eq!(
+            find_item(&def.toolbars[1], ToolItemId::Network),
+            Some(HexCoord::new(6, 0))
+        );
+
+        let old_conf = "\
+v3;16;12;h;0:0:Pen,1:0:Eraser
+v3;460;12;h;0:0:Open,1:0:Save,2:0:Insert,3:0:Theme,4:0:Fullscreen,5:0:Debug
+";
+        let mut layout = ToolbarLayout::from_conf_str(old_conf);
+        assert_eq!(find_item(&layout.toolbars[1], ToolItemId::Network), None);
+        layout.ensure_item_in_last_toolbar(ToolItemId::Network);
+        assert_eq!(
+            find_item(&layout.toolbars[1], ToolItemId::Network),
+            Some(HexCoord::new(6, 0))
+        );
+
+        // If Network is hidden, migration must not re-add it
+        let hidden_conf = "\
+v3;16;12;h;0:0:Pen
+v3hidden;Network
+";
+        let mut hidden_layout = ToolbarLayout::from_conf_str(hidden_conf);
+        hidden_layout.ensure_item_in_last_toolbar(ToolItemId::Network);
+        assert_eq!(
+            find_item(&hidden_layout.toolbars[0], ToolItemId::Network),
+            None
+        );
+        assert_eq!(hidden_layout.hidden_items, vec![ToolItemId::Network]);
     }
 }

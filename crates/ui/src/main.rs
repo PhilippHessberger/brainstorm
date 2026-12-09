@@ -4,12 +4,16 @@ mod theme;
 mod toolbar;
 
 use brainstorm_core::{Camera, CanvasState, MediaItem, MediaKind, StrokeColor, WorldPoint};
+use brainstorm_net::{
+    BoardSnapshot, NetEvent, NetManager, NetMediaAsset, NetMediaItem, NetMessage, NetStroke,
+    SessionRequestKind, DEFAULT_TCP_PORT,
+};
 use brainstorm_renderer::gpu::GpuRenderer;
 use brainstorm_renderer::media::{decode_image_bytes, inspect_pdf, PdfRenderWorker};
 use brainstorm_renderer::RenderConfig;
 use gtk4::prelude::*;
 use gtk4::{
-    gdk, gio, glib, Application, ApplicationWindow, Button, CheckButton, CssProvider,
+    gdk, gio, glib, Application, ApplicationWindow, Button, CheckButton, CssProvider, Entry,
     EventControllerKey, EventControllerMotion, EventControllerScroll, EventControllerScrollFlags,
     Frame, GLArea, GestureClick, GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label,
     MenuButton, Orientation, Overlay, Popover, Separator, SpinButton,
@@ -152,13 +156,17 @@ enum HexForeground {
     None,
     Icon(String),
     Label(String),
-    ThemeMenu { popover: Option<Popover> },
+    Menu {
+        icon_name: String,
+        popover: Option<Popover>,
+    },
 }
 
 struct HexTileStyle {
     color_fill: Option<StrokeColor>,
     is_active: bool,
     is_ghost: bool,
+    live_active: Option<Rc<Cell<bool>>>,
 }
 
 fn build_hex_tile(
@@ -168,7 +176,7 @@ fn build_hex_tile(
     tooltip: Option<&str>,
     theme_config: &Rc<RefCell<ThemeConfig>>,
     hex_drawing_areas: &Rc<RefCell<Vec<gtk4::DrawingArea>>>,
-) -> (Overlay, Option<gtk4::Image>) {
+) -> (Overlay, Option<gtk4::Image>, Option<MenuButton>) {
     let (w, h) = if vertical {
         (HEX_H as i32, HEX_W as i32)
     } else {
@@ -203,9 +211,11 @@ fn build_hex_tile(
                 cr.set_source_rgba(acc[0] as f64, acc[1] as f64, acc[2] as f64, 0.65);
                 let _ = cr.stroke();
             } else {
+                let active =
+                    style.is_active || style.live_active.as_ref().is_some_and(|flag| flag.get());
                 let fill_rgba = if let Some(c) = style.color_fill {
                     [c.r as f64, c.g as f64, c.b as f64, 1.0]
-                } else if style.is_active {
+                } else if active {
                     mix_rgb_f64(theme.ui_bg, theme.ui_accent, 0.24, 0.94)
                 } else {
                     [
@@ -218,7 +228,7 @@ fn build_hex_tile(
                 cr.set_source_rgba(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
                 let _ = cr.fill_preserve();
 
-                if style.is_active {
+                if active {
                     let acc = theme.ui_accent;
                     cr.set_line_width(2.5);
                     cr.set_source_rgba(acc[0] as f64, acc[1] as f64, acc[2] as f64, 1.0);
@@ -235,6 +245,7 @@ fn build_hex_tile(
     hex_drawing_areas.borrow_mut().push(drawing_area);
 
     let mut image_out = None;
+    let mut menu_btn_out = None;
     match foreground {
         HexForeground::None => {}
         HexForeground::Icon(icon_name) => {
@@ -253,9 +264,9 @@ fn build_hex_tile(
             lbl.set_can_target(false);
             overlay.add_overlay(&lbl);
         }
-        HexForeground::ThemeMenu { popover } => {
+        HexForeground::Menu { icon_name, popover } => {
             let menu_btn = MenuButton::builder()
-                .icon_name("preferences-color-symbolic")
+                .icon_name(&icon_name)
                 .has_frame(false)
                 .build();
             menu_btn.add_css_class("flat");
@@ -266,10 +277,11 @@ fn build_hex_tile(
                 menu_btn.set_can_target(false);
             }
             overlay.add_overlay(&menu_btn);
+            menu_btn_out = Some(menu_btn);
         }
     }
 
-    (overlay, image_out)
+    (overlay, image_out, menu_btn_out)
 }
 
 fn item_tooltip(item: ToolItemId) -> String {
@@ -303,13 +315,14 @@ fn item_tooltip(item: ToolItemId) -> String {
         ToolItemId::Theme => "Farbschema & Hintergrund anpassen".to_string(),
         ToolItemId::Fullscreen => "Vollbild umschalten (F11)".to_string(),
         ToolItemId::Debug => "Debug-Ansicht & LOD-Parameter ein-/ausblenden".to_string(),
+        ToolItemId::Network => "Lokales Netzwerk (LAN) – Gemeinsam zeichnen".to_string(),
     }
 }
 
 fn item_foreground(
     item: ToolItemId,
     is_fullscreen: bool,
-    theme_popover: Option<Popover>,
+    menu_popover: Option<Popover>,
 ) -> HexForeground {
     match item {
         ToolItemId::Pen => HexForeground::Icon("document-edit-symbolic".to_string()),
@@ -326,8 +339,9 @@ fn item_foreground(
         ToolItemId::Open => HexForeground::Icon("document-open-symbolic".to_string()),
         ToolItemId::Save => HexForeground::Icon("document-save-symbolic".to_string()),
         ToolItemId::Insert => HexForeground::Icon("insert-image-symbolic".to_string()),
-        ToolItemId::Theme => HexForeground::ThemeMenu {
-            popover: theme_popover,
+        ToolItemId::Theme => HexForeground::Menu {
+            icon_name: "preferences-color-symbolic".to_string(),
+            popover: menu_popover,
         },
         ToolItemId::Fullscreen => HexForeground::Icon(
             if is_fullscreen {
@@ -338,6 +352,10 @@ fn item_foreground(
             .to_string(),
         ),
         ToolItemId::Debug => HexForeground::Icon("utilities-system-monitor-symbolic".to_string()),
+        ToolItemId::Network => HexForeground::Menu {
+            icon_name: "network-workgroup-symbolic".to_string(),
+            popover: menu_popover,
+        },
         _ => HexForeground::None,
     }
 }
@@ -618,6 +636,71 @@ fn build_media_file_dialog() -> gtk4::FileDialog {
         .build()
 }
 
+fn net_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| PathBuf::from(dir).join("brainstorm").join("net.conf"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".config/brainstorm/net.conf"))
+    }
+}
+
+fn default_display_name() -> String {
+    std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("USERNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Brainstorm User".to_string())
+}
+
+fn load_display_name() -> String {
+    let Some(path) = net_config_path() else {
+        return default_display_name();
+    };
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return default_display_name();
+    };
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        default_display_name()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn save_display_name(name: &str) {
+    let Some(path) = net_config_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::write(path, name.trim());
+}
+
+fn parse_target_addr(input: &str) -> Result<std::net::SocketAddr, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Bitte eine IP-Adresse eingeben".to_string());
+    }
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, DEFAULT_TCP_PORT));
+    }
+    Err(format!("Ungültige Adresse: {trimmed}"))
+}
+
 fn main() {
     let app = Application::builder()
         .application_id(APP_ID)
@@ -677,7 +760,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         None => (CanvasState::new(), None, None),
     };
 
+    let net_manager = Rc::new(NetManager::new(load_display_name()));
     let canvas_state = Rc::new(RefCell::new(initial_state));
+    canvas_state
+        .borrow_mut()
+        .set_peer_id_prefix(net_manager.local_peer_id());
+    let net_connected_state = Rc::new(Cell::new(false));
+    let last_cursor_sent: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
     let active_tool = Rc::new(Cell::new(ActiveTool::Pen));
     let active_color = Rc::new(Cell::new(StrokeColor::BLACK));
     let pen_screen_width = Rc::new(Cell::new(4.0));
@@ -755,6 +844,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let current_undo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
     let current_redo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
     let current_fullscreen_icon: Rc<RefCell<Option<gtk4::Image>>> = Rc::new(RefCell::new(None));
+    let current_net_menu_btn: Rc<RefCell<Option<MenuButton>>> = Rc::new(RefCell::new(None));
 
     let toggle_fullscreen = {
         let window = window.clone();
@@ -801,6 +891,37 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             }
         }
     });
+
+    let clear_all_textures: Rc<dyn Fn()> = {
+        let gl_area = gl_area.clone();
+        let gpu_state = Rc::clone(&gpu_state);
+        let overview_gl_area_ref = Rc::clone(&overview_gl_area_ref);
+        let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        Rc::new(move || {
+            if gl_area.is_realized() {
+                gl_area.make_current();
+                if gl_area.error().is_none() {
+                    if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                        unsafe {
+                            gpu.renderer.clear_textures();
+                        }
+                    }
+                }
+            }
+            if let Some(ref o_area) = *overview_gl_area_ref.borrow() {
+                if o_area.is_realized() {
+                    o_area.make_current();
+                    if o_area.error().is_none() {
+                        if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
+                            unsafe {
+                                gpu.renderer.clear_textures();
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
 
     // Theme Popover builder (used by Theme MenuButton in modular floating toolbars)
     let build_theme_popover: Rc<dyn Fn() -> Popover> = {
@@ -1508,6 +1629,259 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
+    // ==================== LAN Collaboration Popover & Banner ====================
+    let net_popover = Popover::new();
+    net_popover.add_css_class("theme-popover");
+    let net_box = gtk4::Box::new(Orientation::Vertical, 8);
+    net_box.set_width_request(300);
+    net_box.set_margin_top(10);
+    net_box.set_margin_bottom(10);
+    net_box.set_margin_start(10);
+    net_box.set_margin_end(10);
+
+    let net_title = Label::new(None);
+    net_title.set_markup("<b>Lokales Netzwerk (LAN)</b>");
+    net_title.set_xalign(0.0);
+    net_box.append(&net_title);
+
+    let name_row = gtk4::Box::new(Orientation::Horizontal, 8);
+    let name_lbl = Label::new(Some("Name:"));
+    let name_entry = Entry::new();
+    name_entry.set_text(&net_manager.display_name());
+    name_entry.set_hexpand(true);
+    {
+        let net_manager = Rc::clone(&net_manager);
+        name_entry.connect_changed(move |entry| {
+            let txt = entry.text().to_string();
+            net_manager.set_display_name(txt.clone());
+            save_display_name(&txt);
+        });
+    }
+    name_row.append(&name_lbl);
+    name_row.append(&name_entry);
+    net_box.append(&name_row);
+
+    let addr_label = Label::new(Some(&format!(
+        "Deine Adresse: {}",
+        net_manager.local_addr_display()
+    )));
+    addr_label.set_xalign(0.0);
+    addr_label.set_selectable(true);
+    addr_label.set_wrap(true);
+    net_box.append(&addr_label);
+
+    let net_status_row = gtk4::Box::new(Orientation::Horizontal, 8);
+    let net_status_label = Label::new(Some("Nicht verbunden"));
+    net_status_label.set_xalign(0.0);
+    net_status_label.set_hexpand(true);
+    net_status_label.set_wrap(true);
+    let disconnect_btn = Button::with_label("Trennen");
+    disconnect_btn.set_visible(false);
+    net_status_row.append(&net_status_label);
+    net_status_row.append(&disconnect_btn);
+    net_box.append(&net_status_row);
+
+    let reset_net_ui_disconnected: Rc<dyn Fn(&str)> = {
+        let net_connected_state = Rc::clone(&net_connected_state);
+        let net_status_label = net_status_label.clone();
+        let disconnect_btn = disconnect_btn.clone();
+        let gpu_state = Rc::clone(&gpu_state);
+        let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
+        let status_label = status_label.clone();
+        let queue_both = Rc::clone(&queue_both);
+        Rc::new(move |status_msg: &str| {
+            net_connected_state.set(false);
+            net_status_label.set_text("Nicht verbunden");
+            disconnect_btn.set_visible(false);
+            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                gpu.renderer.set_remote_cursor(None);
+            }
+            for da in active_hex_drawing_areas.borrow().iter() {
+                da.queue_draw();
+            }
+            status_label.set_text(status_msg);
+            queue_both();
+        })
+    };
+
+    let clear_local_board_for_session: Rc<dyn Fn()> = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let clear_all_textures = Rc::clone(&clear_all_textures);
+        let pdf_worker = Rc::clone(&pdf_worker);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let queue_both = Rc::clone(&queue_both);
+        Rc::new(move || {
+            pdf_worker.clear_in_flight();
+            selected_media_id.set(None);
+            *transform_drag.borrow_mut() = None;
+            canvas_state.borrow_mut().apply_remote_clear();
+            clear_all_textures();
+            sync_history_buttons();
+            queue_both();
+        })
+    };
+
+    {
+        let net_manager = Rc::clone(&net_manager);
+        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
+        disconnect_btn.connect_clicked(move |_| {
+            net_manager.disconnect();
+            reset_net_ui_disconnected("LAN-Verbindung getrennt");
+        });
+    }
+
+    net_box.append(&Separator::new(Orientation::Horizontal));
+
+    let peers_title = Label::new(Some("Gefundene Nutzer im LAN"));
+    peers_title.set_xalign(0.0);
+    net_box.append(&peers_title);
+
+    let peers_box = gtk4::Box::new(Orientation::Vertical, 4);
+    net_box.append(&peers_box);
+
+    net_box.append(&Separator::new(Orientation::Horizontal));
+
+    let direct_title = Label::new(Some("Direkt verbinden (IP:Port)"));
+    direct_title.set_xalign(0.0);
+    net_box.append(&direct_title);
+
+    let ip_entry = Entry::new();
+    ip_entry.set_placeholder_text(Some("z. B. 192.168.1.25:47892"));
+    net_box.append(&ip_entry);
+
+    let direct_btn_row = gtk4::Box::new(Orientation::Horizontal, 6);
+    direct_btn_row.set_homogeneous(true);
+    for (btn_label, kind) in [
+        ("Teilen", SessionRequestKind::ShareMine),
+        ("Neu", SessionRequestKind::NewShared),
+        ("Beitreten", SessionRequestKind::JoinTheirs),
+    ] {
+        let btn = Button::with_label(btn_label);
+        let ip_entry = ip_entry.clone();
+        let net_manager = Rc::clone(&net_manager);
+        let status_label = status_label.clone();
+        btn.connect_clicked(move |_| match parse_target_addr(&ip_entry.text()) {
+            Ok(addr) => {
+                net_manager.send_request(addr, kind);
+                status_label.set_text(&format!("Anfrage gesendet an {addr}..."));
+            }
+            Err(err) => {
+                status_label.set_text(&err);
+            }
+        });
+        direct_btn_row.append(&btn);
+    }
+    net_box.append(&direct_btn_row);
+
+    net_popover.set_child(Some(&net_box));
+
+    let refresh_peers_ui: Rc<dyn Fn()> = {
+        let peers_box = peers_box.clone();
+        let net_manager = Rc::clone(&net_manager);
+        let status_label = status_label.clone();
+        Rc::new(move || {
+            while let Some(child) = peers_box.first_child() {
+                peers_box.remove(&child);
+            }
+            let peers = net_manager.discovered_peers();
+            if peers.is_empty() {
+                let empty_lbl = Label::new(Some("Suche nach anderen Brainstorm-Nutzern..."));
+                empty_lbl.set_xalign(0.0);
+                empty_lbl.set_wrap(true);
+                peers_box.append(&empty_lbl);
+                return;
+            }
+            for peer in peers {
+                let row = gtk4::Box::new(Orientation::Horizontal, 4);
+                let peer_lbl = Label::new(Some(&format!("{} ({})", peer.name, peer.tcp_addr.ip())));
+                peer_lbl.set_xalign(0.0);
+                peer_lbl.set_hexpand(true);
+                peer_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                row.append(&peer_lbl);
+
+                for (btn_label, kind) in [
+                    ("Teilen", SessionRequestKind::ShareMine),
+                    ("Neu", SessionRequestKind::NewShared),
+                    ("Beitreten", SessionRequestKind::JoinTheirs),
+                ] {
+                    let btn = Button::with_label(btn_label);
+                    let net_manager = Rc::clone(&net_manager);
+                    let status_label = status_label.clone();
+                    let tcp_addr = peer.tcp_addr;
+                    let peer_name = peer.name.clone();
+                    btn.connect_clicked(move |_| {
+                        net_manager.send_request(tcp_addr, kind);
+                        status_label.set_text(&format!("Anfrage gesendet an {peer_name}..."));
+                    });
+                    row.append(&btn);
+                }
+                peers_box.append(&row);
+            }
+        })
+    };
+
+    {
+        let refresh_peers_ui = Rc::clone(&refresh_peers_ui);
+        net_popover.connect_show(move |_| {
+            refresh_peers_ui();
+        });
+    }
+
+    let incoming_banner = gtk4::Box::new(Orientation::Horizontal, 8);
+    incoming_banner.add_css_class("brainstorm-statusbar");
+    incoming_banner.set_halign(gtk4::Align::Center);
+    incoming_banner.set_valign(gtk4::Align::Start);
+    incoming_banner.set_margin_top(12);
+    incoming_banner.set_visible(false);
+
+    let incoming_label = Label::new(None);
+    let accept_btn = Button::with_label("Annehmen");
+    let decline_btn = Button::with_label("Ablehnen");
+    incoming_banner.append(&incoming_label);
+    incoming_banner.append(&accept_btn);
+    incoming_banner.append(&decline_btn);
+    canvas_overlay.add_overlay(&incoming_banner);
+
+    let pending_request_kind: Rc<Cell<Option<SessionRequestKind>>> = Rc::new(Cell::new(None));
+
+    {
+        let incoming_banner = incoming_banner.clone();
+        let pending_request_kind = Rc::clone(&pending_request_kind);
+        let canvas_state = Rc::clone(&canvas_state);
+        let net_manager = Rc::clone(&net_manager);
+        let clear_local_board_for_session = Rc::clone(&clear_local_board_for_session);
+        accept_btn.connect_clicked(move |_| {
+            incoming_banner.set_visible(false);
+            let kind = pending_request_kind.take();
+            match kind {
+                Some(SessionRequestKind::JoinTheirs) => {
+                    let snap = BoardSnapshot::from_canvas(&canvas_state.borrow());
+                    net_manager.respond_to_request(true, Some(snap));
+                }
+                Some(SessionRequestKind::NewShared) => {
+                    clear_local_board_for_session();
+                    net_manager.respond_to_request(true, None);
+                }
+                Some(SessionRequestKind::ShareMine) | None => {
+                    net_manager.respond_to_request(true, None);
+                }
+            }
+        });
+    }
+
+    {
+        let incoming_banner = incoming_banner.clone();
+        let pending_request_kind = Rc::clone(&pending_request_kind);
+        let net_manager = Rc::clone(&net_manager);
+        decline_btn.connect_clicked(move |_| {
+            incoming_banner.set_visible(false);
+            pending_request_kind.set(None);
+            net_manager.respond_to_request(false, None);
+        });
+    }
+
     let save_to_path = {
         let canvas_state = Rc::clone(&canvas_state);
         let current_file = Rc::clone(&current_file);
@@ -1596,45 +1970,23 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
-        let gl_area = gl_area.clone();
-        let gpu_state = Rc::clone(&gpu_state);
-        let overview_gl_area_ref = Rc::clone(&overview_gl_area_ref);
-        let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        let clear_all_textures = Rc::clone(&clear_all_textures);
+        let net_manager = Rc::clone(&net_manager);
         let pdf_worker = Rc::clone(&pdf_worker);
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
         Rc::new(
             move |path: &Path| match brainstorm_core::storage::load_board(path) {
-                Ok(loaded) => {
+                Ok(mut loaded) => {
                     pdf_worker.clear_in_flight();
                     selected_media_id.set(None);
                     *transform_drag.borrow_mut() = None;
+                    loaded.set_peer_id_prefix(net_manager.local_peer_id());
                     let zoom = loaded.camera.zoom;
                     let stroke_count = loaded.stroke_count();
                     *canvas_state.borrow_mut() = loaded;
                     *current_file.borrow_mut() = Some(path.to_path_buf());
-                    if gl_area.is_realized() {
-                        gl_area.make_current();
-                        if gl_area.error().is_none() {
-                            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
-                                unsafe {
-                                    gpu.renderer.clear_textures();
-                                }
-                            }
-                        }
-                    }
-                    if let Some(ref o_area) = *overview_gl_area_ref.borrow() {
-                        if o_area.is_realized() {
-                            o_area.make_current();
-                            if o_area.error().is_none() {
-                                if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
-                                    unsafe {
-                                        gpu.renderer.clear_textures();
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    clear_all_textures();
                     update_window_title(&window, Some(path));
                     sync_history_buttons();
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
@@ -1693,6 +2045,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
         let load_board_from_path = Rc::clone(&load_board_from_path);
+        let net_manager = Rc::clone(&net_manager);
         Rc::new(move |path: &Path, target_world: WorldPoint| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Datei");
             let ext = path
@@ -1727,7 +2080,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         let start_x = target_world.x - page_w * 0.5;
                         let start_y = target_world.y - page_h * 0.5;
 
-                        {
+                        let (net_asset, net_items) = {
                             let mut state = canvas_state.borrow_mut();
                             let asset_id =
                                 state.add_media_asset("application/pdf".to_string(), bytes);
@@ -1743,7 +2096,25 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                     page_h,
                                 ));
                             }
-                            state.add_media_items_with_undo(items);
+                            let created_ids = state.add_media_items_with_undo(items);
+                            if net_manager.is_connected() {
+                                let asset = state.media_asset(asset_id).map(NetMediaAsset::from);
+                                let net_items: Vec<NetMediaItem> = created_ids
+                                    .iter()
+                                    .filter_map(|&id| state.media_item(id).map(NetMediaItem::from))
+                                    .collect();
+                                (asset, net_items)
+                            } else {
+                                (None, Vec::new())
+                            }
+                        };
+                        if net_manager.is_connected() {
+                            if let Some(asset) = net_asset {
+                                net_manager.send_message(NetMessage::MediaAssetAdded(asset));
+                            }
+                            if !net_items.is_empty() {
+                                net_manager.send_message(NetMessage::MediaItemsAdded(net_items));
+                            }
                         }
 
                         sync_history_buttons();
@@ -1774,10 +2145,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 _ => "application/octet-stream",
                             };
 
-                            {
+                            let (net_asset, net_items) = {
                                 let mut state = canvas_state.borrow_mut();
                                 let asset_id = state.add_media_asset(mime.to_string(), bytes);
-                                state.add_media_items_with_undo(vec![(
+                                let created_ids = state.add_media_items_with_undo(vec![(
                                     asset_id,
                                     MediaKind::Image,
                                     x,
@@ -1785,6 +2156,28 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                     img_w,
                                     img_h,
                                 )]);
+                                if net_manager.is_connected() {
+                                    let asset =
+                                        state.media_asset(asset_id).map(NetMediaAsset::from);
+                                    let net_items: Vec<NetMediaItem> = created_ids
+                                        .iter()
+                                        .filter_map(|&id| {
+                                            state.media_item(id).map(NetMediaItem::from)
+                                        })
+                                        .collect();
+                                    (asset, net_items)
+                                } else {
+                                    (None, Vec::new())
+                                }
+                            };
+                            if net_manager.is_connected() {
+                                if let Some(asset) = net_asset {
+                                    net_manager.send_message(NetMessage::MediaAssetAdded(asset));
+                                }
+                                if !net_items.is_empty() {
+                                    net_manager
+                                        .send_message(NetMessage::MediaItemsAdded(net_items));
+                                }
                             }
 
                             sync_history_buttons();
@@ -1848,6 +2241,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
+        let net_manager = Rc::clone(&net_manager);
         Rc::new(move || {
             let mut state = canvas_state.borrow_mut();
             if state.undo() {
@@ -1859,7 +2253,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 *transform_drag.borrow_mut() = None;
                 let zoom = state.camera.zoom;
                 let stroke_count = state.stroke_count();
+                let snap = if net_manager.is_connected() {
+                    Some(BoardSnapshot::from_canvas(&state))
+                } else {
+                    None
+                };
                 drop(state);
+                if let Some(snap) = snap {
+                    net_manager.send_message(NetMessage::BoardSnapshot(snap));
+                }
                 sync_history_buttons();
                 queue_both();
                 status_label.set_text(&format!(
@@ -1878,6 +2280,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
+        let net_manager = Rc::clone(&net_manager);
         Rc::new(move || {
             let mut state = canvas_state.borrow_mut();
             if state.redo() {
@@ -1889,7 +2292,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 *transform_drag.borrow_mut() = None;
                 let zoom = state.camera.zoom;
                 let stroke_count = state.stroke_count();
+                let snap = if net_manager.is_connected() {
+                    Some(BoardSnapshot::from_canvas(&state))
+                } else {
+                    None
+                };
                 drop(state);
+                if let Some(snap) = snap {
+                    net_manager.send_message(NetMessage::BoardSnapshot(snap));
+                }
                 sync_history_buttons();
                 queue_both();
                 status_label.set_text(&format!(
@@ -1911,6 +2322,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let pdf_worker = Rc::clone(&pdf_worker);
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
+        let net_manager = Rc::clone(&net_manager);
         Rc::new(move || {
             let dialog = gtk4::AlertDialog::builder()
                 .message("Alles löschen?")
@@ -1928,6 +2340,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let pdf_worker = Rc::clone(&pdf_worker);
             let selected_media_id = Rc::clone(&selected_media_id);
             let transform_drag = Rc::clone(&transform_drag);
+            let net_manager = Rc::clone(&net_manager);
             dialog.choose(Some(&window), gio::Cancellable::NONE, move |res| {
                 if matches!(res, Ok(1)) {
                     pdf_worker.clear_in_flight();
@@ -1938,6 +2351,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let zoom = state.camera.zoom;
                     let stroke_count = state.stroke_count();
                     drop(state);
+                    if net_manager.is_connected() {
+                        net_manager.send_message(NetMessage::BoardCleared);
+                    }
                     sync_history_buttons();
                     queue_both();
                     status_label.set_text(&format!(
@@ -2015,9 +2431,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let perform_save = Rc::clone(&perform_save);
         let perform_insert = Rc::clone(&perform_insert);
         let build_theme_popover = Rc::clone(&build_theme_popover);
+        let net_popover = net_popover.clone();
+        let current_net_menu_btn = Rc::clone(&current_net_menu_btn);
+        let net_connected_state = Rc::clone(&net_connected_state);
         let debug_panel = debug_panel.clone();
 
         Rc::new(move || {
+            if let Some(old_btn) = current_net_menu_btn.borrow_mut().take() {
+                old_btn.set_popover(None::<&Popover>);
+            }
             for old_widget in active_toolbar_widgets.borrow_mut().drain(..) {
                 canvas_overlay.remove_overlay(&old_widget);
             }
@@ -2064,12 +2486,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let render_min_row = all_coords.iter().map(|c| c.row).min().unwrap_or(0) & !1;
 
                 // Drag handle tile (⋮⋮)
-                let (drag_handle, _) = build_hex_tile(
+                let (drag_handle, _, _) = build_hex_tile(
                     tb.vertical,
                     HexTileStyle {
                         color_fill: None,
                         is_active: false,
                         is_ghost: false,
+                        live_active: None,
                     },
                     HexForeground::Label("⋮⋮".to_string()),
                     Some("Ziehen zum Verschieben · Doppelklick: Ausrichtung · Rechtsklick: Edit-Modus"),
@@ -2247,20 +2670,30 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         _ => color_fill.is_some_and(|c| colors_match(c, active_color.get())),
                     };
 
-                    let theme_popover = if item == ToolItemId::Theme && !editing {
-                        Some(build_theme_popover())
+                    let menu_popover = if !editing {
+                        match item {
+                            ToolItemId::Theme => Some(build_theme_popover()),
+                            ToolItemId::Network => Some(net_popover.clone()),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
-                    let foreground = item_foreground(item, is_fullscreen.get(), theme_popover);
+                    let foreground = item_foreground(item, is_fullscreen.get(), menu_popover);
+                    let live_active = if item == ToolItemId::Network {
+                        Some(Rc::clone(&net_connected_state))
+                    } else {
+                        None
+                    };
 
                     let tip = item_tooltip(item);
-                    let (tile, img_opt) = build_hex_tile(
+                    let (tile, img_opt, menu_btn_opt) = build_hex_tile(
                         tb.vertical,
                         HexTileStyle {
                             color_fill,
                             is_active,
                             is_ghost: false,
+                            live_active,
                         },
                         foreground,
                         Some(&tip),
@@ -2283,6 +2716,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         }
                         ToolItemId::Fullscreen => {
                             *current_fullscreen_icon.borrow_mut() = img_opt;
+                        }
+                        ToolItemId::Network if !editing => {
+                            *current_net_menu_btn.borrow_mut() = menu_btn_opt;
                         }
                         _ => {}
                     }
@@ -2310,7 +2746,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             toolbar_layout.borrow().save();
                             schedule_rebuild();
                         });
-                    } else if item != ToolItemId::Theme {
+                    } else if !matches!(item, ToolItemId::Theme | ToolItemId::Network) {
                         let click = GestureClick::new();
                         click.set_button(1);
                         click.connect_pressed(|gesture, _n_press, _x, _y| {
@@ -2471,12 +2907,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
                 // Ghost drop slots in Edit Mode
                 for ghost_coord in ghost_slots {
-                    let (ghost_tile, _) = build_hex_tile(
+                    let (ghost_tile, _, _) = build_hex_tile(
                         tb.vertical,
                         HexTileStyle {
                             color_fill: None,
                             is_active: false,
                             is_ghost: true,
+                            live_active: None,
                         },
                         HexForeground::None,
                         Some("Tile hier ablegen"),
@@ -2515,12 +2952,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 banner.set_margin_top(12);
 
                 // Row 0 (col = 0..4): Action hexagon tiles (+, conceal, reset, done)
-                let (new_tb_tile, _) = build_hex_tile(
+                let (new_tb_tile, _, _) = build_hex_tile(
                     false,
                     HexTileStyle {
                         color_fill: None,
                         is_active: false,
                         is_ghost: false,
+                        live_active: None,
                     },
                     HexForeground::Icon("list-add-symbolic".to_string()),
                     Some("Tile hierher ziehen für eine neue Toolbar"),
@@ -2542,12 +2980,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let (p0x, p0y) = cell_pixel_pos(HexCoord::new(0, 0), 0, 0, false);
                 banner.put(&new_tb_tile, p0x, p0y);
 
-                let (hide_tile, _) = build_hex_tile(
+                let (hide_tile, _, _) = build_hex_tile(
                     false,
                     HexTileStyle {
                         color_fill: None,
                         is_active: false,
                         is_ghost: false,
+                        live_active: None,
                     },
                     HexForeground::Icon("view-conceal-symbolic".to_string()),
                     Some("Tile hierher ziehen zum Verstecken"),
@@ -2567,12 +3006,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let (p1x, p1y) = cell_pixel_pos(HexCoord::new(1, 0), 0, 0, false);
                 banner.put(&hide_tile, p1x, p1y);
 
-                let (reset_tile, _) = build_hex_tile(
+                let (reset_tile, _, _) = build_hex_tile(
                     false,
                     HexTileStyle {
                         color_fill: None,
                         is_active: false,
                         is_ghost: false,
+                        live_active: None,
                     },
                     HexForeground::Icon("edit-undo-symbolic".to_string()),
                     Some("Standard-Toolbar-Layout wiederherstellen"),
@@ -2591,12 +3031,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let (p2x, p2y) = cell_pixel_pos(HexCoord::new(2, 0), 0, 0, false);
                 banner.put(&reset_tile, p2x, p2y);
 
-                let (done_tile, _) = build_hex_tile(
+                let (done_tile, _, _) = build_hex_tile(
                     false,
                     HexTileStyle {
                         color_fill: None,
                         is_active: false,
                         is_ghost: false,
+                        live_active: None,
                     },
                     HexForeground::Icon("object-select-symbolic".to_string()),
                     Some("Toolbar-Edit-Modus beenden (Esc)"),
@@ -2619,12 +3060,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
                     let color_fill = hidden_item.stroke_color();
                     let foreground = item_foreground(hidden_item, is_fullscreen.get(), None);
-                    let (hidden_tile, _) = build_hex_tile(
+                    let (hidden_tile, _, _) = build_hex_tile(
                         false,
                         HexTileStyle {
                             color_fill,
                             is_active: false,
                             is_ghost: false,
+                            live_active: None,
                         },
                         foreground,
                         Some("Ziehen, um diese Tile wieder in eine Toolbar zu legen"),
@@ -2660,12 +3102,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     } else {
                         HexForeground::None
                     };
-                    let (ghost_tile, _) = build_hex_tile(
+                    let (ghost_tile, _, _) = build_hex_tile(
                         false,
                         HexTileStyle {
                             color_fill: None,
                             is_active: false,
                             is_ghost: true,
+                            live_active: None,
                         },
                         fg,
                         Some("Tile hierher ziehen zum Verstecken"),
@@ -2856,6 +3299,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let transform_drag = Rc::clone(&transform_drag);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let queue_both = Rc::clone(&queue_both);
+        let net_manager = Rc::clone(&net_manager);
         Rc::new(move || {
             let Some(drag_state) = transform_drag.borrow_mut().take() else {
                 return;
@@ -2863,12 +3307,54 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let mut state = canvas_state.borrow_mut();
             if let Some(after) = state.media_item(drag_state.item_id).cloned() {
                 if after != drag_state.before {
+                    let net_item = if net_manager.is_connected() {
+                        Some(NetMediaItem::from(&after))
+                    } else {
+                        None
+                    };
                     state.record_media_transform_undo(drag_state.before, after);
                     drop(state);
+                    if let Some(item) = net_item {
+                        net_manager.send_message(NetMessage::MediaTransformed(item));
+                    }
                     sync_history_buttons();
                 }
             }
             queue_both();
+        })
+    };
+
+    let maybe_send_cursor_move = {
+        let net_manager = Rc::clone(&net_manager);
+        let canvas_state = Rc::clone(&canvas_state);
+        let gl_area = gl_area.clone();
+        let active_color = Rc::clone(&active_color);
+        let last_cursor_sent = Rc::clone(&last_cursor_sent);
+        Rc::new(move |x: f64, y: f64| {
+            if !net_manager.is_connected() {
+                return;
+            }
+            let now = std::time::Instant::now();
+            let should_send = match last_cursor_sent.get() {
+                Some(prev) => now.duration_since(prev) >= std::time::Duration::from_millis(60),
+                None => true,
+            };
+            if !should_send {
+                return;
+            }
+            let vw = gl_area.width() as f64;
+            let vh = gl_area.height() as f64;
+            if vw <= 0.0 || vh <= 0.0 {
+                return;
+            }
+            last_cursor_sent.set(Some(now));
+            let world_pt = canvas_state.borrow().camera.screen_to_world(x, y, vw, vh);
+            let c = active_color.get();
+            net_manager.send_message(NetMessage::CursorMove {
+                x: world_pt.x,
+                y: world_pt.y,
+                color: [c.r, c.g, c.b],
+            });
         })
     };
 
@@ -2991,11 +3477,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let stylus_selecting = Rc::clone(&stylus_selecting);
         let stylus_ignoring_stroke = Rc::clone(&stylus_ignoring_stroke);
         let update_select_interaction = Rc::clone(&update_select_interaction);
+        let maybe_send_cursor_move = Rc::clone(&maybe_send_cursor_move);
 
         stylus.connect_motion(move |gesture, x, y| {
             if stylus_ignoring_stroke.get() {
                 return;
             }
+            maybe_send_cursor_move(x, y);
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
 
             let vw = gl_area.width() as f64;
@@ -3053,6 +3541,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let stylus_ignoring_stroke = Rc::clone(&stylus_ignoring_stroke);
         let update_select_interaction = Rc::clone(&update_select_interaction);
         let end_select_interaction = Rc::clone(&end_select_interaction);
+        let net_manager = Rc::clone(&net_manager);
 
         stylus.connect_up(move |gesture, x, y| {
             stylus_active.set(false);
@@ -3077,7 +3566,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             drop(state);
 
             if stylus_erasing.get() {
-                canvas_state.borrow_mut().end_erase();
+                let ids = canvas_state.borrow_mut().end_erase_returning();
+                if !ids.is_empty() && net_manager.is_connected() {
+                    net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                }
                 stylus_erasing.set(false);
                 sync_history_buttons();
 
@@ -3092,7 +3584,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 {
                     let mut c = canvas_state.borrow_mut();
                     c.append_point(world_pt, pressure);
-                    c.end_stroke();
+                    if let Some(stroke) = c.end_stroke_returning() {
+                        if net_manager.is_connected() {
+                            net_manager
+                                .send_message(NetMessage::StrokeAdded(NetStroke::from(&stroke)));
+                        }
+                    }
                 }
                 sync_history_buttons();
 
@@ -3295,6 +3792,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let stylus_active = Rc::clone(&stylus_active);
         let update_select_interaction = Rc::clone(&update_select_interaction);
         let end_select_interaction = Rc::clone(&end_select_interaction);
+        let net_manager = Rc::clone(&net_manager);
 
         drag.connect_drag_end(move |gesture, offset_x, offset_y| {
             if stylus_active.get() || !is_pointer_fallback(gesture) {
@@ -3313,7 +3811,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     end_select_interaction();
                     drag_selecting.set(false);
                 } else if drag_erasing.get() {
-                    canvas_state.borrow_mut().end_erase();
+                    let ids = canvas_state.borrow_mut().end_erase_returning();
+                    if !ids.is_empty() && net_manager.is_connected() {
+                        net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                    }
                     drag_erasing.set(false);
                     sync_history_buttons();
 
@@ -3342,7 +3843,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     {
                         let mut c = canvas_state.borrow_mut();
                         c.append_point(world_pt, 0.5);
-                        c.end_stroke();
+                        if let Some(stroke) = c.end_stroke_returning() {
+                            if net_manager.is_connected() {
+                                net_manager.send_message(NetMessage::StrokeAdded(NetStroke::from(
+                                    &stroke,
+                                )));
+                            }
+                        }
                     }
                     sync_history_buttons();
 
@@ -3520,9 +4027,14 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     {
         let gl_area_motion = gl_area.clone();
         let last_cursor = Rc::clone(&last_cursor);
+        let maybe_send_cursor_move = Rc::clone(&maybe_send_cursor_move);
+        let stylus_active = Rc::clone(&stylus_active);
 
         motion.connect_motion(move |controller, x, y| {
             last_cursor.set((x, y));
+            if !stylus_active.get() {
+                maybe_send_cursor_move(x, y);
+            }
             if let Some(device) = controller.current_event_device() {
                 if matches!(
                     device.source(),
@@ -3563,6 +4075,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let net_manager = Rc::clone(&net_manager);
 
         key_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
             if keyval == gdk::Key::Shift_L || keyval == gdk::Key::Shift_R {
@@ -3644,6 +4157,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     selected_media_id.set(None);
                     *transform_drag.borrow_mut() = None;
                     if removed {
+                        if net_manager.is_connected() {
+                            net_manager.send_message(NetMessage::MediaRemoved(id));
+                        }
                         sync_history_buttons();
                         status_label.set_text(&format!(
                             "Medium gelöscht | Zoom: {} | Strokes: {}",
@@ -3693,10 +4209,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let window_for_focus = window.clone();
 
         key_controller.connect_key_released(move |_controller, keyval, _keycode, state| {
             if keyval == gdk::Key::Shift_L || keyval == gdk::Key::Shift_R {
                 shift_held.set(false);
+                return;
+            }
+            if gtk4::prelude::GtkWindowExt::focus(&window_for_focus)
+                .is_some_and(|w| w.is::<gtk4::Editable>())
+            {
+                space_held.set(false);
                 return;
             }
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
@@ -3756,10 +4279,31 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let gpu_state = Rc::clone(&gpu_state);
         let queue_both = Rc::clone(&queue_both);
         let window_alive = Rc::clone(&window_alive);
+        let net_manager = Rc::clone(&net_manager);
+        let net_popover = net_popover.clone();
+        let refresh_peers_ui = Rc::clone(&refresh_peers_ui);
+        let incoming_banner = incoming_banner.clone();
+        let incoming_label = incoming_label.clone();
+        let pending_request_kind = Rc::clone(&pending_request_kind);
+        let net_status_label = net_status_label.clone();
+        let disconnect_btn = disconnect_btn.clone();
+        let net_connected_state = Rc::clone(&net_connected_state);
+        let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
+        let canvas_state = Rc::clone(&canvas_state);
+        let clear_all_textures = Rc::clone(&clear_all_textures);
+        let clear_local_board_for_session = Rc::clone(&clear_local_board_for_session);
+        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let status_label = status_label.clone();
+        let mut peer_refresh_ticks: u32 = 0;
+
         glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
             if !window_alive.get() {
                 return glib::ControlFlow::Break;
             }
+
             let results = pdf_worker.poll_results();
             if !results.is_empty() && gl_area.is_realized() {
                 gl_area.make_current();
@@ -3776,6 +4320,130 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
                 queue_both();
             }
+
+            peer_refresh_ticks = peer_refresh_ticks.wrapping_add(1);
+            if peer_refresh_ticks >= 40 {
+                peer_refresh_ticks = 0;
+                if net_popover.is_visible() {
+                    refresh_peers_ui();
+                }
+            }
+
+            for event in net_manager.poll_events() {
+                match event {
+                    NetEvent::IncomingRequest { from_name, kind } => {
+                        pending_request_kind.set(Some(kind));
+                        let msg = match kind {
+                            SessionRequestKind::ShareMine => {
+                                format!("{from_name} möchte sein Board mit dir teilen.")
+                            }
+                            SessionRequestKind::NewShared => {
+                                format!(
+                                    "{from_name} lädt dich zu einem neuen gemeinsamen Board ein."
+                                )
+                            }
+                            SessionRequestKind::JoinTheirs => {
+                                format!("{from_name} möchte deinem aktuellen Board beitreten.")
+                            }
+                        };
+                        incoming_label.set_text(&msg);
+                        incoming_banner.set_visible(true);
+                    }
+                    NetEvent::RequestDeclined { by_name } => {
+                        status_label.set_text(&format!("{by_name} hat die Einladung abgelehnt"));
+                    }
+                    NetEvent::SessionStarted {
+                        peer_name,
+                        send_snapshot,
+                        clear_local,
+                    } => {
+                        if clear_local {
+                            clear_local_board_for_session();
+                        }
+                        if send_snapshot {
+                            let snap = BoardSnapshot::from_canvas(&canvas_state.borrow());
+                            net_manager.send_message(NetMessage::BoardSnapshot(snap));
+                        }
+                        net_connected_state.set(true);
+                        net_status_label.set_text(&format!("Verbunden mit {peer_name} (Live)"));
+                        disconnect_btn.set_visible(true);
+                        for da in active_hex_drawing_areas.borrow().iter() {
+                            da.queue_draw();
+                        }
+                        status_label.set_text(&format!("Verbunden mit {peer_name} (Live)"));
+                        queue_both();
+                    }
+                    NetEvent::MessageReceived(msg) => match msg {
+                        NetMessage::BoardSnapshot(snap) => {
+                            let cam = canvas_state.borrow().camera;
+                            let mut next = snap.into_canvas(cam);
+                            next.set_peer_id_prefix(net_manager.local_peer_id());
+                            *canvas_state.borrow_mut() = next;
+                            clear_all_textures();
+                            pdf_worker.clear_in_flight();
+                            selected_media_id.set(None);
+                            *transform_drag.borrow_mut() = None;
+                            sync_history_buttons();
+                            queue_both();
+                        }
+                        NetMessage::StrokeAdded(ns) => {
+                            canvas_state
+                                .borrow_mut()
+                                .apply_remote_stroke(ns.into_core());
+                            queue_both();
+                        }
+                        NetMessage::StrokesRemoved(ids) => {
+                            canvas_state.borrow_mut().apply_remote_remove_strokes(&ids);
+                            queue_both();
+                        }
+                        NetMessage::MediaAssetAdded(na) => {
+                            canvas_state
+                                .borrow_mut()
+                                .apply_remote_media_asset(na.into_core());
+                        }
+                        NetMessage::MediaItemsAdded(nis) => {
+                            let items = nis.into_iter().map(NetMediaItem::into_core).collect();
+                            canvas_state.borrow_mut().apply_remote_media_items(items);
+                            queue_both();
+                        }
+                        NetMessage::MediaTransformed(ni) => {
+                            canvas_state
+                                .borrow_mut()
+                                .apply_remote_transform_media(ni.into_core());
+                            queue_both();
+                        }
+                        NetMessage::MediaRemoved(id) => {
+                            if selected_media_id.get() == Some(id) {
+                                selected_media_id.set(None);
+                                *transform_drag.borrow_mut() = None;
+                            }
+                            canvas_state.borrow_mut().apply_remote_remove_media(id);
+                            queue_both();
+                        }
+                        NetMessage::BoardCleared => {
+                            clear_local_board_for_session();
+                        }
+                        NetMessage::CursorMove { x, y, color } => {
+                            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                                gpu.renderer
+                                    .set_remote_cursor(Some((WorldPoint::new(x, y), color)));
+                            }
+                            gl_area.queue_render();
+                        }
+                        NetMessage::Disconnect => {
+                            reset_net_ui_disconnected("Partner hat die Verbindung getrennt");
+                        }
+                        NetMessage::SessionRequest { .. } | NetMessage::SessionResponse { .. } => {}
+                    },
+                    NetEvent::PeerDisconnected { reason } => {
+                        reset_net_ui_disconnected(&format!("Verbindung beendet: {reason}"));
+                    }
+                    NetEvent::Error(err) => {
+                        status_label.set_text(&format!("Netzwerk-Fehler: {err}"));
+                    }
+                }
+            }
+
             glib::ControlFlow::Continue
         });
     }

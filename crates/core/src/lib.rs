@@ -438,6 +438,7 @@ pub struct CanvasState {
     pub rtree: rstar::RTree<StrokeRTreeEntry>,
     pub active_count: usize,
     pub next_id: u64,
+    id_prefix: u64,
     pub active_stroke: Option<Stroke>,
     pub camera: Camera,
     media_assets: Vec<MediaAsset>,
@@ -456,6 +457,7 @@ impl Default for CanvasState {
             rtree: rstar::RTree::new(),
             active_count: 0,
             next_id: 0,
+            id_prefix: 0,
             active_stroke: None,
             camera: Camera::default(),
             media_assets: Vec::new(),
@@ -512,6 +514,7 @@ impl CanvasState {
             rtree,
             active_count,
             next_id,
+            id_prefix: 0,
             active_stroke: None,
             camera,
             media_assets,
@@ -521,6 +524,40 @@ impl CanvasState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_erase: None,
+        }
+    }
+
+    pub fn set_peer_id_prefix(&mut self, peer_id: u32) {
+        self.id_prefix = (peer_id as u64) << 32;
+    }
+
+    fn allocate_seq(counter: &mut u64, prefix: u64) -> u64 {
+        if prefix == 0 {
+            if *counter == 0 {
+                *counter = 1;
+            }
+            let id = *counter;
+            *counter += 1;
+            return id;
+        }
+        let mut seq = *counter & 0xFFFF_FFFF;
+        if seq == 0 {
+            seq = 1;
+        }
+        let next_seq = seq.wrapping_add(1) & 0xFFFF_FFFF;
+        *counter = if next_seq == 0 { 1 } else { next_seq };
+        prefix | seq
+    }
+
+    fn bump_counter_for_id(counter: &mut u64, id: u64, prefix: u64) {
+        if (id & 0xFFFF_FFFF_0000_0000) != prefix {
+            return;
+        }
+        if prefix == 0 {
+            *counter = (*counter).max(id.saturating_add(1));
+        } else {
+            let next_seq = (id & 0xFFFF_FFFF).saturating_add(1) & 0xFFFF_FFFF;
+            *counter = (*counter & 0xFFFF_FFFF).max(next_seq);
         }
     }
 
@@ -553,11 +590,7 @@ impl CanvasState {
     }
 
     pub fn add_media_asset(&mut self, mime: String, data: Vec<u8>) -> u64 {
-        if self.next_media_asset_id == 0 {
-            self.next_media_asset_id = 1;
-        }
-        let id = self.next_media_asset_id;
-        self.next_media_asset_id += 1;
+        let id = Self::allocate_seq(&mut self.next_media_asset_id, self.id_prefix);
         self.media_assets.push(MediaAsset { id, mime, data });
         id
     }
@@ -572,11 +605,7 @@ impl CanvasState {
         let mut created_items = Vec::with_capacity(items.len());
         let mut created_ids = Vec::with_capacity(items.len());
         for (asset_id, kind, x, y, width, height) in items {
-            if self.next_media_item_id == 0 {
-                self.next_media_item_id = 1;
-            }
-            let id = self.next_media_item_id;
-            self.next_media_item_id += 1;
+            let id = Self::allocate_seq(&mut self.next_media_item_id, self.id_prefix);
             created_ids.push(id);
             created_items.push(MediaItem {
                 id,
@@ -635,17 +664,12 @@ impl CanvasState {
     }
 
     fn allocate_id(&mut self) -> u64 {
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        Self::allocate_seq(&mut self.next_id, self.id_prefix)
     }
 
     fn insert_stroke_with_id(&mut self, stroke: Stroke) {
         let id = stroke.id;
-        self.next_id = self.next_id.max(id + 1);
+        Self::bump_counter_for_id(&mut self.next_id, id, self.id_prefix);
 
         // Find empty slot or push
         let slot = if let Some(idx) = self.strokes.iter().position(|s| s.is_none()) {
@@ -701,9 +725,16 @@ impl CanvasState {
     }
 
     pub fn end_stroke(&mut self) {
-        if let Some(stroke) = self.active_stroke.take() {
-            self.add_completed_stroke(stroke);
+        let _ = self.end_stroke_returning();
+    }
+
+    pub fn end_stroke_returning(&mut self) -> Option<Stroke> {
+        let stroke = self.active_stroke.take()?;
+        let id = self.add_completed_stroke(stroke);
+        if id == 0 {
+            return None;
         }
+        self.stroke_by_id(id).cloned()
     }
 
     pub fn begin_erase(&mut self) {
@@ -746,12 +777,77 @@ impl CanvasState {
     }
 
     pub fn end_erase(&mut self) {
-        if let Some(batch) = self.pending_erase.take() {
-            if !batch.is_empty() {
-                self.undo_stack.push(UndoAction::EraseStrokes(batch));
-                self.redo_stack.clear();
+        let _ = self.end_erase_returning();
+    }
+
+    pub fn end_erase_returning(&mut self) -> Vec<u64> {
+        let Some(batch) = self.pending_erase.take() else {
+            return Vec::new();
+        };
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u64> = batch.iter().map(|s| s.id).collect();
+        self.undo_stack.push(UndoAction::EraseStrokes(batch));
+        self.redo_stack.clear();
+        ids
+    }
+
+    pub fn stroke_by_id(&self, id: u64) -> Option<&Stroke> {
+        self.strokes.iter().flatten().find(|s| s.id == id)
+    }
+
+    pub fn apply_remote_stroke(&mut self, stroke: Stroke) {
+        if stroke.points.is_empty() || self.stroke_by_id(stroke.id).is_some() {
+            return;
+        }
+        self.insert_stroke_with_id(stroke);
+    }
+
+    pub fn apply_remote_remove_strokes(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.remove_stroke(id);
+        }
+    }
+
+    pub fn apply_remote_media_asset(&mut self, asset: MediaAsset) {
+        if self.media_asset(asset.id).is_some() {
+            return;
+        }
+        Self::bump_counter_for_id(&mut self.next_media_asset_id, asset.id, self.id_prefix);
+        self.media_assets.push(asset);
+    }
+
+    pub fn apply_remote_media_items(&mut self, items: Vec<MediaItem>) {
+        for item in items {
+            if self.media_item(item.id).is_none() {
+                Self::bump_counter_for_id(&mut self.next_media_item_id, item.id, self.id_prefix);
+                self.media_items.push(item);
             }
         }
+    }
+
+    pub fn apply_remote_transform_media(&mut self, updated: MediaItem) {
+        if let Some(item) = self.media_item_mut(updated.id) {
+            item.x = updated.x;
+            item.y = updated.y;
+            item.width = updated.width;
+            item.height = updated.height;
+            item.rotation = updated.rotation;
+        }
+    }
+
+    pub fn apply_remote_remove_media(&mut self, id: u64) {
+        self.media_items.retain(|m| m.id != id);
+    }
+
+    pub fn apply_remote_clear(&mut self) {
+        self.strokes.clear();
+        self.rtree = rstar::RTree::new();
+        self.active_count = 0;
+        self.media_items.clear();
+        self.active_stroke = None;
+        self.pending_erase = None;
     }
 
     pub fn remove_stroke(&mut self, id: u64) -> Option<Stroke> {
@@ -803,7 +899,7 @@ impl CanvasState {
 
     fn restore_media_items(&mut self, items: &[MediaItem]) {
         for item in items {
-            self.next_media_item_id = self.next_media_item_id.max(item.id.saturating_add(1));
+            Self::bump_counter_for_id(&mut self.next_media_item_id, item.id, self.id_prefix);
         }
         self.media_items.extend(items.iter().cloned());
     }
@@ -967,17 +1063,7 @@ impl CanvasState {
                 stroke.push_point(WorldPoint::new(x, y), pressure);
             }
 
-            let id = if self.next_id == 0 {
-                self.next_id = 1;
-                let id = self.next_id;
-                self.next_id += 1;
-                id
-            } else {
-                let id = self.next_id;
-                self.next_id += 1;
-                id
-            };
-            stroke.id = id;
+            stroke.id = self.allocate_id();
             new_strokes.push(stroke);
         }
 
@@ -1531,5 +1617,86 @@ mod tests {
         assert!(state.redo());
         assert!(state.media_item(2).is_none());
         assert_eq!(state.media_items().len(), 1);
+    }
+
+    #[test]
+    fn test_peer_id_prefix_and_remote_sync() {
+        let mut alice = CanvasState::new();
+        alice.set_peer_id_prefix(0x1234_5678);
+
+        let mut bob = CanvasState::new();
+        bob.set_peer_id_prefix(0xABCD_EF01);
+
+        alice.begin_stroke(3.0, WorldPoint::new(0.0, 0.0), 0.5);
+        alice.append_point(WorldPoint::new(10.0, 10.0), 0.7);
+        let alice_stroke = alice.end_stroke_returning().unwrap();
+        assert_eq!(alice_stroke.id, (0x1234_5678_u64 << 32) | 1);
+        assert_eq!(
+            alice.stroke_by_id(alice_stroke.id).unwrap().id,
+            alice_stroke.id
+        );
+
+        let alice_asset_id = alice.add_media_asset("image/png".to_string(), vec![1, 2, 3]);
+        assert_eq!(alice_asset_id, (0x1234_5678_u64 << 32) | 1);
+        let alice_item_ids = alice.add_media_items_with_undo(vec![(
+            alice_asset_id,
+            MediaKind::Image,
+            10.0,
+            20.0,
+            100.0,
+            80.0,
+        )]);
+        assert_eq!(alice_item_ids, vec![(0x1234_5678_u64 << 32) | 1]);
+
+        // Bob applies Alice's stroke and media without polluting Bob's undo stack or Bob's ID sequence
+        bob.apply_remote_stroke(alice_stroke.clone());
+        // Duplicate stroke ID is skipped
+        bob.apply_remote_stroke(alice_stroke.clone());
+        assert_eq!(bob.stroke_count(), 1);
+        assert!(!bob.can_undo());
+
+        // Bob's next local IDs still use Bob's prefix and start at seq 1
+        bob.begin_stroke(2.0, WorldPoint::new(50.0, 50.0), 0.5);
+        bob.append_point(WorldPoint::new(60.0, 60.0), 0.5);
+        let bob_stroke = bob.end_stroke_returning().unwrap();
+        assert_eq!(bob_stroke.id, (0xABCD_EF01_u64 << 32) | 1);
+        assert_ne!(bob_stroke.id, alice_stroke.id);
+
+        // Remote media asset + item + transform + remove
+        let asset = alice.media_asset(alice_asset_id).unwrap().clone();
+        bob.apply_remote_media_asset(asset.clone());
+        bob.apply_remote_media_asset(asset);
+        assert_eq!(bob.media_assets().len(), 1);
+
+        let item = alice.media_item(alice_item_ids[0]).unwrap().clone();
+        bob.apply_remote_media_items(vec![item.clone()]);
+        bob.apply_remote_media_items(vec![item.clone()]);
+        assert_eq!(bob.media_items().len(), 1);
+
+        let mut updated_item = item;
+        updated_item.x = 300.0;
+        updated_item.rotation = 0.5;
+        bob.apply_remote_transform_media(updated_item.clone());
+        assert_eq!(bob.media_item(updated_item.id).unwrap().x, 300.0);
+        assert_eq!(bob.media_item(updated_item.id).unwrap().rotation, 0.5);
+
+        bob.apply_remote_remove_media(updated_item.id);
+        assert!(bob.media_items().is_empty());
+
+        // Erase returning + remote remove strokes
+        bob.begin_erase();
+        assert_eq!(bob.erase_at(WorldPoint::new(5.0, 5.0), 5.0), 1);
+        let erased_ids = bob.end_erase_returning();
+        assert_eq!(erased_ids, vec![alice_stroke.id]);
+
+        alice.apply_remote_remove_strokes(&erased_ids);
+        assert_eq!(alice.stroke_count(), 0);
+        assert!(alice.can_undo()); // Alice's local undo stack still intact
+
+        // Remote clear does not touch undo stack
+        alice.apply_remote_clear();
+        assert_eq!(alice.stroke_count(), 0);
+        assert!(alice.media_items().is_empty());
+        assert!(alice.can_undo());
     }
 }
