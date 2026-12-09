@@ -1,0 +1,638 @@
+use brainstorm_core::{CanvasState, Stroke, WorldPoint};
+use glow::HasContext;
+
+use crate::{
+    adaptive_grid_spacing, classify_stroke_lod, clip_segment_to_rect, clip_thick_segment_to_rect,
+    StrokeLod,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CapsuleInstance {
+    pub p0: [f32; 2],
+    pub p1: [f32; 2],
+    pub r0: f32,
+    pub r1: f32,
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PolyVertex {
+    pub pos: [f32; 2],
+    pub color: [f32; 4],
+}
+
+unsafe fn as_byte_slice<T>(slice: &[T]) -> &[u8] {
+    core::slice::from_raw_parts(slice.as_ptr() as *const u8, core::mem::size_of_val(slice))
+}
+
+pub struct GpuRenderer {
+    gl: glow::Context,
+    grid_program: glow::Program,
+    capsule_program: glow::Program,
+    poly_program: glow::Program,
+
+    grid_vao: glow::VertexArray,
+    capsule_vao: glow::VertexArray,
+    capsule_vbo: glow::Buffer,
+    poly_vao: glow::VertexArray,
+    poly_vbo: glow::Buffer,
+
+    // Uniform locations
+    grid_locs: GridUniforms,
+    capsule_locs: CapsuleUniforms,
+    poly_locs: PolyUniforms,
+
+    pub instances: Vec<CapsuleInstance>,
+    pub poly_verts: Vec<PolyVertex>,
+}
+
+struct GridUniforms {
+    u_viewport: glow::UniformLocation,
+    u_scale: glow::UniformLocation,
+    u_fine_px: glow::UniformLocation,
+    u_coarse_px: glow::UniformLocation,
+    u_origin_fine: glow::UniformLocation,
+    u_origin_coarse: glow::UniformLocation,
+    u_fine_alpha: glow::UniformLocation,
+    u_coarse_alpha: glow::UniformLocation,
+}
+
+struct CapsuleUniforms {
+    u_viewport: glow::UniformLocation,
+}
+
+struct PolyUniforms {
+    u_viewport: glow::UniformLocation,
+}
+
+impl GpuRenderer {
+    /// # Safety
+    /// The caller must ensure that a valid OpenGL context is active and current.
+    pub unsafe fn new(gl: glow::Context) -> Result<Self, String> {
+        // Compile shaders
+        let grid_vs_src = "#version 330 core\n\
+            void main() {\n\
+                float x = float((gl_VertexID & 1) << 2);\n\
+                float y = float((gl_VertexID & 2) << 1);\n\
+                gl_Position = vec4(x - 1.0, y - 1.0, 0.0, 1.0);\n\
+            }";
+
+        let grid_fs_src = "#version 330 core\n\
+            out vec4 frag_color;\n\
+            uniform vec2 u_viewport;\n\
+            uniform float u_scale;\n\
+            uniform float u_fine_px;\n\
+            uniform float u_coarse_px;\n\
+            uniform vec2 u_origin_fine;\n\
+            uniform vec2 u_origin_coarse;\n\
+            uniform float u_fine_alpha;\n\
+            uniform float u_coarse_alpha;\n\
+            void main() {\n\
+                vec2 p = vec2(gl_FragCoord.x / u_scale, u_viewport.y - gl_FragCoord.y / u_scale);\n\
+                vec2 df = mod(p - u_origin_fine + 0.5 * u_fine_px, u_fine_px) - 0.5 * u_fine_px;\n\
+                float dist_f = length(df);\n\
+                float dot_f = smoothstep(1.1 + 0.5, 1.1 - 0.5, dist_f);\n\
+                vec2 dc = mod(p - u_origin_coarse + 0.5 * u_coarse_px, u_coarse_px) - 0.5 * u_coarse_px;\n\
+                float dist_c = length(dc);\n\
+                float dot_c = smoothstep(1.8 + 0.5, 1.8 - 0.5, dist_c);\n\
+                vec3 col = vec3(1.0);\n\
+                col = mix(col, vec3(0.85), dot_f * u_fine_alpha);\n\
+                col = mix(col, vec3(0.7), dot_c * u_coarse_alpha);\n\
+                frag_color = vec4(col, 1.0);\n\
+            }";
+
+        let capsule_vs_src = "#version 330 core\n\
+            layout(location = 0) in vec2 a_p0;\n\
+            layout(location = 1) in vec2 a_p1;\n\
+            layout(location = 2) in float a_r0;\n\
+            layout(location = 3) in float a_r1;\n\
+            layout(location = 4) in vec4 a_color;\n\
+            uniform vec2 u_viewport;\n\
+            out vec2 v_pos;\n\
+            out vec2 v_p0;\n\
+            out vec2 v_p1;\n\
+            out float v_r0;\n\
+            out float v_r1;\n\
+            out vec4 v_color;\n\
+            void main() {\n\
+                float max_r = max(a_r0, a_r1);\n\
+                vec2 bmin = clamp(min(a_p0, a_p1) - vec2(max_r + 1.5), vec2(0.0), u_viewport);\n\
+                vec2 bmax = clamp(max(a_p0, a_p1) + vec2(max_r + 1.5), vec2(0.0), u_viewport);\n\
+                vec2 corner = vec2(float((gl_VertexID & 1)), float((gl_VertexID & 2) >> 1));\n\
+                vec2 pos = mix(bmin, bmax, corner);\n\
+                vec2 ndc = vec2(pos.x / u_viewport.x * 2.0 - 1.0, 1.0 - pos.y / u_viewport.y * 2.0);\n\
+                gl_Position = vec4(ndc, 0.0, 1.0);\n\
+                v_pos = pos;\n\
+                v_p0 = a_p0;\n\
+                v_p1 = a_p1;\n\
+                v_r0 = a_r0;\n\
+                v_r1 = a_r1;\n\
+                v_color = a_color;\n\
+            }";
+
+        let capsule_fs_src = "#version 330 core\n\
+            in vec2 v_pos;\n\
+            in vec2 v_p0;\n\
+            in vec2 v_p1;\n\
+            in float v_r0;\n\
+            in float v_r1;\n\
+            in vec4 v_color;\n\
+            out vec4 frag_color;\n\
+            void main() {\n\
+                vec2 pa = v_pos - v_p0;\n\
+                vec2 ba = v_p1 - v_p0;\n\
+                float len_sq = dot(ba, ba);\n\
+                float h = (len_sq > 1e-6) ? clamp(dot(pa, ba) / len_sq, 0.0, 1.0) : 0.0;\n\
+                float r = mix(v_r0, v_r1, h);\n\
+                float d = length(pa - ba * h) - r;\n\
+                float cov = smoothstep(0.6, -0.6, d);\n\
+                if (cov <= 0.0) discard;\n\
+                frag_color = vec4(v_color.rgb, v_color.a * cov);\n\
+            }";
+
+        let poly_vs_src = "#version 330 core\n\
+            layout(location = 0) in vec2 a_pos;\n\
+            layout(location = 1) in vec4 a_color;\n\
+            uniform vec2 u_viewport;\n\
+            out vec4 v_color;\n\
+            void main() {\n\
+                vec2 ndc = vec2(a_pos.x / u_viewport.x * 2.0 - 1.0, 1.0 - a_pos.y / u_viewport.y * 2.0);\n\
+                gl_Position = vec4(ndc, 0.0, 1.0);\n\
+                v_color = a_color;\n\
+            }";
+
+        let poly_fs_src = "#version 330 core\n\
+            in vec4 v_color;\n\
+            out vec4 frag_color;\n\
+            void main() {\n\
+                frag_color = v_color;\n\
+            }";
+
+        let grid_program = link_program(&gl, grid_vs_src, grid_fs_src)?;
+        let capsule_program = link_program(&gl, capsule_vs_src, capsule_fs_src)?;
+        let poly_program = link_program(&gl, poly_vs_src, poly_fs_src)?;
+
+        let grid_locs = GridUniforms {
+            u_viewport: gl
+                .get_uniform_location(grid_program, "u_viewport")
+                .ok_or_else(|| "Missing u_viewport in grid shader".to_string())?,
+            u_scale: gl
+                .get_uniform_location(grid_program, "u_scale")
+                .ok_or_else(|| "Missing u_scale in grid shader".to_string())?,
+            u_fine_px: gl
+                .get_uniform_location(grid_program, "u_fine_px")
+                .ok_or_else(|| "Missing u_fine_px in grid shader".to_string())?,
+            u_coarse_px: gl
+                .get_uniform_location(grid_program, "u_coarse_px")
+                .ok_or_else(|| "Missing u_coarse_px in grid shader".to_string())?,
+            u_origin_fine: gl
+                .get_uniform_location(grid_program, "u_origin_fine")
+                .ok_or_else(|| "Missing u_origin_fine in grid shader".to_string())?,
+            u_origin_coarse: gl
+                .get_uniform_location(grid_program, "u_origin_coarse")
+                .ok_or_else(|| "Missing u_origin_coarse in grid shader".to_string())?,
+            u_fine_alpha: gl
+                .get_uniform_location(grid_program, "u_fine_alpha")
+                .ok_or_else(|| "Missing u_fine_alpha in grid shader".to_string())?,
+            u_coarse_alpha: gl
+                .get_uniform_location(grid_program, "u_coarse_alpha")
+                .ok_or_else(|| "Missing u_coarse_alpha in grid shader".to_string())?,
+        };
+
+        let capsule_locs = CapsuleUniforms {
+            u_viewport: gl
+                .get_uniform_location(capsule_program, "u_viewport")
+                .ok_or_else(|| "Missing u_viewport in capsule shader".to_string())?,
+        };
+
+        let poly_locs = PolyUniforms {
+            u_viewport: gl
+                .get_uniform_location(poly_program, "u_viewport")
+                .ok_or_else(|| "Missing u_viewport in poly shader".to_string())?,
+        };
+
+        let grid_vao = gl.create_vertex_array()?;
+
+        let capsule_vao = gl.create_vertex_array()?;
+        let capsule_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(capsule_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(capsule_vbo));
+
+        let stride = core::mem::size_of::<CapsuleInstance>() as i32;
+        // p0: vec2 (loc 0)
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+        gl.vertex_attrib_divisor(0, 1);
+
+        // p1: vec2 (loc 1)
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 8);
+        gl.vertex_attrib_divisor(1, 1);
+
+        // r0: float (loc 2)
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 16);
+        gl.vertex_attrib_divisor(2, 1);
+
+        // r1: float (loc 3)
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, stride, 20);
+        gl.vertex_attrib_divisor(3, 1);
+
+        // color: vec4 (loc 4)
+        gl.enable_vertex_attrib_array(4);
+        gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 24);
+        gl.vertex_attrib_divisor(4, 1);
+
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+        let poly_vao = gl.create_vertex_array()?;
+        let poly_vbo = gl.create_buffer()?;
+        gl.bind_vertex_array(Some(poly_vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(poly_vbo));
+
+        let poly_stride = core::mem::size_of::<PolyVertex>() as i32;
+        // pos: vec2 (loc 0)
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, poly_stride, 0);
+        // color: vec4 (loc 1)
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, poly_stride, 8);
+
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+        Ok(Self {
+            gl,
+            grid_program,
+            capsule_program,
+            poly_program,
+            grid_vao,
+            capsule_vao,
+            capsule_vbo,
+            poly_vao,
+            poly_vbo,
+            grid_locs,
+            capsule_locs,
+            poly_locs,
+            instances: Vec::new(),
+            poly_verts: Vec::new(),
+        })
+    }
+
+    pub fn render(
+        &mut self,
+        state: &CanvasState,
+        logical_w: f64,
+        logical_h: f64,
+        scale_factor: i32,
+    ) {
+        unsafe {
+            let gl = &self.gl;
+            gl.viewport(
+                0,
+                0,
+                (logical_w as i32) * scale_factor,
+                (logical_h as i32) * scale_factor,
+            );
+
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+
+            // -----------------------------------------------------------------
+            // Pass 1: Dot-Grid
+            // -----------------------------------------------------------------
+            gl.use_program(Some(self.grid_program));
+
+            let camera = &state.camera;
+            let fine_spacing = adaptive_grid_spacing(camera.zoom, 24.0);
+            let coarse_spacing = fine_spacing * 10.0;
+            let fine_px = (fine_spacing * camera.zoom) as f32;
+            let coarse_px = (coarse_spacing * camera.zoom) as f32;
+
+            let fine_alpha = ((fine_px - 24.0) / 100.0).clamp(0.0, 1.0) * 0.35;
+            let coarse_alpha = 0.45f32;
+
+            let (ox, oy) = camera.world_to_screen(WorldPoint::new(0.0, 0.0), logical_w, logical_h);
+            let origin_fine_x = ox.rem_euclid(fine_spacing * camera.zoom) as f32;
+            let origin_fine_y = oy.rem_euclid(fine_spacing * camera.zoom) as f32;
+            let origin_coarse_x = ox.rem_euclid(coarse_spacing * camera.zoom) as f32;
+            let origin_coarse_y = oy.rem_euclid(coarse_spacing * camera.zoom) as f32;
+
+            gl.uniform_2_f32(
+                Some(&self.grid_locs.u_viewport),
+                logical_w as f32,
+                logical_h as f32,
+            );
+            gl.uniform_1_f32(Some(&self.grid_locs.u_scale), scale_factor as f32);
+            gl.uniform_1_f32(Some(&self.grid_locs.u_fine_px), fine_px);
+            gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_px), coarse_px);
+            gl.uniform_2_f32(
+                Some(&self.grid_locs.u_origin_fine),
+                origin_fine_x,
+                origin_fine_y,
+            );
+            gl.uniform_2_f32(
+                Some(&self.grid_locs.u_origin_coarse),
+                origin_coarse_x,
+                origin_coarse_y,
+            );
+            gl.uniform_1_f32(Some(&self.grid_locs.u_fine_alpha), fine_alpha);
+            gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_alpha), coarse_alpha);
+
+            gl.bind_vertex_array(Some(self.grid_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.bind_vertex_array(None);
+
+            // -----------------------------------------------------------------
+            // Pass 2 & 3: Strokes (Collect & Render)
+            // -----------------------------------------------------------------
+            self.instances.clear();
+            self.poly_verts.clear();
+
+            let viewport_world = camera.visible_world_bounds(logical_w, logical_h);
+
+            let mut process_stroke = |stroke: &Stroke, min_seg_px_override: Option<f64>| {
+                if stroke.points.is_empty() {
+                    return;
+                }
+
+                let min_segment_px = match min_seg_px_override {
+                    Some(val) => val,
+                    None => match classify_stroke_lod(stroke, camera, &viewport_world) {
+                        StrokeLod::Culled => return,
+                        StrokeLod::DotHint => {
+                            let pt = stroke.points[0];
+                            let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
+                            self.instances.push(CapsuleInstance {
+                                p0: [sx as f32, sy as f32],
+                                p1: [sx as f32, sy as f32],
+                                r0: 1.8,
+                                r1: 1.8,
+                                color: [0.25, 0.45, 0.75, 0.55],
+                            });
+                            return;
+                        }
+                        StrokeLod::Full { min_segment_px } => min_segment_px,
+                    },
+                };
+
+                let mut last_screen_pt: Option<(f64, f64)> = None;
+                let mut last_r = 0.0;
+
+                for (i, pt) in stroke.points.iter().enumerate() {
+                    let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
+                    let r =
+                        0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64);
+
+                    if i == 0 {
+                        last_screen_pt = Some((sx, sy));
+                        last_r = r;
+                        continue;
+                    }
+
+                    let (prev_x, prev_y) = last_screen_pt.unwrap();
+                    let dist = (sx - prev_x).hypot(sy - prev_y);
+
+                    if min_seg_px_override.is_none()
+                        && dist < min_segment_px
+                        && i < stroke.points.len() - 1
+                    {
+                        continue;
+                    }
+
+                    let x0 = prev_x;
+                    let y0 = prev_y;
+                    let x1 = sx;
+                    let y1 = sy;
+                    let r0 = last_r;
+                    let r1 = r;
+
+                    let raw_max_r = r0.max(r1);
+                    let alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
+                    let color = [0.1, 0.1, 0.1, alpha];
+
+                    if raw_max_r > 50_000.0 {
+                        if let Some(poly) = clip_thick_segment_to_rect(
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            raw_max_r * 2.0,
+                            0.0,
+                            0.0,
+                            logical_w,
+                            logical_h,
+                        ) {
+                            let slice = poly.as_slice();
+                            if slice.len() >= 3 {
+                                let p0 = slice[0];
+                                for j in 1..(slice.len() - 1) {
+                                    let p1 = slice[j];
+                                    let p2 = slice[j + 1];
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p0.0 as f32, p0.1 as f32],
+                                        color,
+                                    });
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p1.0 as f32, p1.1 as f32],
+                                        color,
+                                    });
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p2.0 as f32, p2.1 as f32],
+                                        color,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        // Quick BBox check
+                        let min_bx = x0.min(x1) - raw_max_r - 2.0;
+                        let max_bx = x0.max(x1) + raw_max_r + 2.0;
+                        let min_by = y0.min(y1) - raw_max_r - 2.0;
+                        let max_by = y0.max(y1) + raw_max_r + 2.0;
+
+                        if max_bx >= 0.0
+                            && min_bx <= logical_w
+                            && max_by >= 0.0
+                            && min_by <= logical_h
+                        {
+                            let pad = raw_max_r + 8.0;
+                            let (cx0, cy0, cx1, cy1) = if x0 < -1e6
+                                || x0 > 1e6
+                                || y0 < -1e6
+                                || y0 > 1e6
+                                || x1 < -1e6
+                                || x1 > 1e6
+                                || y1 < -1e6
+                                || y1 > 1e6
+                            {
+                                match clip_segment_to_rect(
+                                    x0,
+                                    y0,
+                                    x1,
+                                    y1,
+                                    -pad,
+                                    -pad,
+                                    logical_w + pad,
+                                    logical_h + pad,
+                                ) {
+                                    Some(((bx0, by0), (bx1, by1))) => (bx0, by0, bx1, by1),
+                                    None => {
+                                        last_screen_pt = Some((sx, sy));
+                                        last_r = r;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                (x0, y0, x1, y1)
+                            };
+
+                            let r0_draw = r0.max(0.25) as f32;
+                            let r1_draw = r1.max(0.25) as f32;
+
+                            self.instances.push(CapsuleInstance {
+                                p0: [cx0 as f32, cy0 as f32],
+                                p1: [cx1 as f32, cy1 as f32],
+                                r0: r0_draw,
+                                r1: r1_draw,
+                                color,
+                            });
+                        }
+                    }
+
+                    last_screen_pt = Some((sx, sy));
+                    last_r = r;
+                }
+
+                if stroke.points.len() == 1 {
+                    let pt = stroke.points[0];
+                    let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
+                    let r =
+                        (0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64))
+                            .max(0.25) as f32;
+                    let alpha = ((r * 2.0) / 0.5).clamp(0.04, 1.0);
+                    self.instances.push(CapsuleInstance {
+                        p0: [sx as f32, sy as f32],
+                        p1: [sx as f32, sy as f32],
+                        r0: r,
+                        r1: r,
+                        color: [0.1, 0.1, 0.1, alpha],
+                    });
+                }
+            };
+
+            for stroke in &state.strokes {
+                process_stroke(stroke, None);
+            }
+
+            if let Some(active) = &state.active_stroke {
+                process_stroke(active, Some(0.0));
+            }
+
+            // Render Capsule Instances
+            if !self.instances.is_empty() {
+                gl.use_program(Some(self.capsule_program));
+                gl.uniform_2_f32(
+                    Some(&self.capsule_locs.u_viewport),
+                    logical_w as f32,
+                    logical_h as f32,
+                );
+
+                gl.bind_vertex_array(Some(self.capsule_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.capsule_vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    as_byte_slice(&self.instances),
+                    glow::DYNAMIC_DRAW,
+                );
+
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, self.instances.len() as i32);
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
+
+            // Render Polygons (mega strokes)
+            if !self.poly_verts.is_empty() {
+                gl.use_program(Some(self.poly_program));
+                gl.uniform_2_f32(
+                    Some(&self.poly_locs.u_viewport),
+                    logical_w as f32,
+                    logical_h as f32,
+                );
+
+                gl.bind_vertex_array(Some(self.poly_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.poly_vbo));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    as_byte_slice(&self.poly_verts),
+                    glow::DYNAMIC_DRAW,
+                );
+
+                gl.draw_arrays(glow::TRIANGLES, 0, self.poly_verts.len() as i32);
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
+        }
+    }
+
+    /// # Safety
+    /// The caller must ensure that a valid OpenGL context is active and current when destroying GL objects.
+    pub unsafe fn destroy(&self) {
+        let gl = &self.gl;
+        gl.delete_program(self.grid_program);
+        gl.delete_program(self.capsule_program);
+        gl.delete_program(self.poly_program);
+        gl.delete_vertex_array(self.grid_vao);
+        gl.delete_vertex_array(self.capsule_vao);
+        gl.delete_buffer(self.capsule_vbo);
+        gl.delete_vertex_array(self.poly_vao);
+        gl.delete_buffer(self.poly_vbo);
+    }
+}
+
+unsafe fn compile_shader(
+    gl: &glow::Context,
+    shader_type: u32,
+    source: &str,
+) -> Result<glow::Shader, String> {
+    let shader = gl.create_shader(shader_type)?;
+    gl.shader_source(shader, source);
+    gl.compile_shader(shader);
+    if gl.get_shader_compile_status(shader) {
+        Ok(shader)
+    } else {
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        Err(log)
+    }
+}
+
+unsafe fn link_program(
+    gl: &glow::Context,
+    vs_src: &str,
+    fs_src: &str,
+) -> Result<glow::Program, String> {
+    let program = gl.create_program()?;
+    let vs = compile_shader(gl, glow::VERTEX_SHADER, vs_src)?;
+    let fs = compile_shader(gl, glow::FRAGMENT_SHADER, fs_src)?;
+    gl.attach_shader(program, vs);
+    gl.attach_shader(program, fs);
+    gl.link_program(program);
+
+    gl.detach_shader(program, vs);
+    gl.detach_shader(program, fs);
+    gl.delete_shader(vs);
+    gl.delete_shader(fs);
+
+    if gl.get_program_link_status(program) {
+        Ok(program)
+    } else {
+        let log = gl.get_program_info_log(program);
+        gl.delete_program(program);
+        Err(log)
+    }
+}

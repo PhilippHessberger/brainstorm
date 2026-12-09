@@ -1,3 +1,5 @@
+pub mod gpu;
+
 use brainstorm_core::{BBox, Camera, Stroke, WorldPoint};
 
 #[derive(Debug, Clone, Copy, PartialEq)]

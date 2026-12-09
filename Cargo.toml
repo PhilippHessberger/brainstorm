@@ -14,3 +14,5 @@ license = "MIT"
 
 [workspace.dependencies]
 gtk4 = { version = "0.9", features = ["v4_14"] }
+glow = "0.14"
+libloading = "0.8"

@@ -8,3 +8,6 @@ license.workspace = true
 brainstorm-core = { path = "../core" }
 brainstorm-renderer = { path = "../renderer" }
 gtk4 = { workspace = true }
+libloading = { workspace = true }
+glow = { workspace = true }
+gtk4-macros = "0.9"
