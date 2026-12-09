@@ -201,16 +201,49 @@ fn build_brainstorm_file_dialog(title: &str) -> gtk4::FileDialog {
 }
 
 fn main() {
-    let app = Application::builder().application_id(APP_ID).build();
+    let app = Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
 
-    app.connect_activate(build_ui);
+    app.connect_activate(|app| build_ui(app, None));
+    app.connect_open(|app, files, _hint| {
+        let path = files.first().and_then(|f| f.path());
+        build_ui(app, path);
+    });
     app.run();
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     install_swatch_css();
 
-    let canvas_state = Rc::new(RefCell::new(CanvasState::new()));
+    let (initial_state, initial_path, initial_status) = match initial_file {
+        Some(path) => match brainstorm_core::storage::load_board(&path) {
+            Ok(loaded) => {
+                let zoom = loaded.camera.zoom;
+                let count = loaded.stroke_count();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("board.brainstorm");
+                let msg = format!(
+                    "Geöffnet: {} | Zoom: {} | Strokes: {}",
+                    name,
+                    format_zoom(zoom),
+                    count
+                );
+                (loaded, Some(path), Some(msg))
+            }
+            Err(err) => (
+                CanvasState::new(),
+                None,
+                Some(format!("Fehler beim Öffnen: {err}")),
+            ),
+        },
+        None => (CanvasState::new(), None, None),
+    };
+
+    let canvas_state = Rc::new(RefCell::new(initial_state));
     let active_tool = Rc::new(Cell::new(ActiveTool::Pen));
     let active_color = Rc::new(Cell::new(StrokeColor::BLACK));
     let pen_screen_width = Rc::new(Cell::new(4.0));
@@ -224,7 +257,7 @@ fn build_ui(app: &Application) {
 
     let render_config = Rc::new(RefCell::new(RenderConfig::default()));
     let overview_camera = Rc::new(RefCell::new(Camera::default()));
-    let current_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let current_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(initial_path.clone()));
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -232,6 +265,7 @@ fn build_ui(app: &Application) {
         .default_width(1100)
         .default_height(750)
         .build();
+    update_window_title(&window, initial_path.as_deref());
 
     let header_bar = HeaderBar::new();
     window.set_titlebar(Some(&header_bar));
@@ -1821,6 +1855,10 @@ fn build_ui(app: &Application) {
         });
     }
     window.add_controller(key_controller);
+
+    if let Some(msg) = initial_status {
+        status_label.set_text(&msg);
+    }
 
     window.present();
 }
