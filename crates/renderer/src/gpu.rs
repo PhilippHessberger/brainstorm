@@ -487,7 +487,7 @@ impl GpuRenderer {
                     let fade_start = config.fade_start_radius_px;
                     let fade_end = config.fade_end_radius_px.max(fade_start + 1.0);
 
-                    if ref_r >= fade_end {
+                    if !matches!(lod_res, StrokeLod::Culled) && ref_r >= fade_end {
                         if lod_reference.is_some() {
                             // Debug overview: very pale orange-gray
                             let raw_max_r = r0.max(r1);
@@ -529,7 +529,7 @@ impl GpuRenderer {
                     let alpha = base_alpha * alpha_factor;
 
                     let capsule_color = match lod_res {
-                        StrokeLod::Culled => [0.65, 0.65, 0.65, 0.35],
+                        StrokeLod::Culled => [0.55, 0.55, 0.55, 0.5],
                         StrokeLod::DotHint => [0.15, 0.45, 0.95, 0.85],
                         StrokeLod::Full { .. } => {
                             if is_fade_zone && (config.color_by_lod || lod_reference.is_some()) {
@@ -609,7 +609,7 @@ impl GpuRenderer {
                     let fade_start = config.fade_start_radius_px;
                     let fade_end = config.fade_end_radius_px.max(fade_start + 1.0);
 
-                    if ref_r >= fade_end {
+                    if !matches!(lod_res, StrokeLod::Culled) && ref_r >= fade_end {
                         if lod_reference.is_some() {
                             let min_bx = sx - r - 2.0;
                             let max_bx = sx + r + 2.0;
@@ -644,7 +644,7 @@ impl GpuRenderer {
                     let alpha = base_alpha * alpha_factor;
 
                     let capsule_color = match lod_res {
-                        StrokeLod::Culled => [0.65, 0.65, 0.65, 0.35],
+                        StrokeLod::Culled => [0.55, 0.55, 0.55, 0.5],
                         StrokeLod::DotHint => [0.15, 0.45, 0.95, 0.85],
                         StrokeLod::Full { .. } => {
                             if is_fade_zone && (config.color_by_lod || lod_reference.is_some()) {
