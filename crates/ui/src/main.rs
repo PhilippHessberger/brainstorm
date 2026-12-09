@@ -1,7 +1,7 @@
 use brainstorm_core::{CanvasState, WorldPoint};
 use brainstorm_renderer::{
-    adaptive_grid_spacing, classify_stroke_lod, clip_segment_to_rect, world_to_camera_relative,
-    StrokeLod,
+    adaptive_grid_spacing, classify_stroke_lod, clip_segment_to_rect, clip_thick_segment_to_rect,
+    world_to_camera_relative, StrokeLod,
 };
 use gtk4::gdk;
 use gtk4::prelude::*;
@@ -156,8 +156,8 @@ fn build_ui(app: &Application) {
                 }
             }
 
-            // Helper to draw a stroke with geometry-preserving screen-space LOD + per-segment clipping
-            let max_line_width = vw.max(vh) * 8.0;
+            // Helper to draw a stroke with geometry-preserving screen-space LOD + exact clipping (no width cap!)
+            const WIDE_STROKE_THRESHOLD_PX: f64 = 1024.0;
             let draw_stroke_lod_impl =
                 |cr: &gtk4::cairo::Context,
                  stroke: &brainstorm_core::Stroke,
@@ -180,23 +180,37 @@ fn build_ui(app: &Application) {
                             * state.camera.zoom
                             * (0.2 + 1.3 * first.pressure as f64);
                         let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
-                        let line_width = raw_width.clamp(0.5, max_line_width);
-                        let pad = line_width * 0.6 + 4.0;
-                        if prev_sx >= -pad
-                            && prev_sx <= vw + pad
-                            && prev_sy >= -pad
-                            && prev_sy <= vh + pad
-                        {
-                            cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
-                            cr.set_line_width(line_width);
-                            cr.arc(
-                                prev_sx,
-                                prev_sy,
-                                line_width * 0.5,
-                                0.0,
-                                std::f64::consts::PI * 2.0,
-                            );
-                            let _ = cr.fill();
+                        cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
+                        if raw_width > WIDE_STROKE_THRESHOLD_PX {
+                            if let Some(poly) = clip_thick_segment_to_rect(
+                                prev_sx, prev_sy, prev_sx, prev_sy, raw_width, 0.0, 0.0, vw, vh,
+                            ) {
+                                let pts = poly.as_slice();
+                                cr.move_to(pts[0].0, pts[0].1);
+                                for &(px, py) in &pts[1..] {
+                                    cr.line_to(px, py);
+                                }
+                                cr.close_path();
+                                let _ = cr.fill();
+                            }
+                        } else {
+                            let line_width = raw_width.max(0.5);
+                            let pad = line_width * 0.6 + 4.0;
+                            if prev_sx >= -pad
+                                && prev_sx <= vw + pad
+                                && prev_sy >= -pad
+                                && prev_sy <= vh + pad
+                            {
+                                cr.set_line_width(line_width);
+                                cr.arc(
+                                    prev_sx,
+                                    prev_sy,
+                                    line_width * 0.5,
+                                    0.0,
+                                    std::f64::consts::PI * 2.0,
+                                );
+                                let _ = cr.fill();
+                            }
                         }
                         return;
                     }
@@ -210,17 +224,40 @@ fn build_ui(app: &Application) {
                                 * state.camera.zoom
                                 * (0.2 + 1.3 * avg_pressure as f64);
                             let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
-                            let line_width = raw_width.clamp(0.5, max_line_width);
-                            let pad = line_width * 0.6 + 4.0;
 
-                            if let Some(((cx0, cy0), (cx1, cy1))) =
-                                clip_segment_to_rect(x0, y0, x1, y1, -pad, -pad, vw + pad, vh + pad)
-                            {
-                                cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
-                                cr.set_line_width(line_width);
-                                cr.move_to(cx0, cy0);
-                                cr.line_to(cx1, cy1);
-                                let _ = cr.stroke();
+                            if raw_width > WIDE_STROKE_THRESHOLD_PX {
+                                // Exact f64 band polygon clipped to viewport: zero width capping, zero Cairo overflow.
+                                if let Some(poly) = clip_thick_segment_to_rect(
+                                    x0, y0, x1, y1, raw_width, 0.0, 0.0, vw, vh,
+                                ) {
+                                    let pts = poly.as_slice();
+                                    cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
+                                    cr.move_to(pts[0].0, pts[0].1);
+                                    for &(px, py) in &pts[1..] {
+                                        cr.line_to(px, py);
+                                    }
+                                    cr.close_path();
+                                    let _ = cr.fill();
+                                }
+                            } else {
+                                let line_width = raw_width.max(0.5);
+                                let pad = line_width * 0.6 + 4.0;
+                                if let Some(((cx0, cy0), (cx1, cy1))) = clip_segment_to_rect(
+                                    x0,
+                                    y0,
+                                    x1,
+                                    y1,
+                                    -pad,
+                                    -pad,
+                                    vw + pad,
+                                    vh + pad,
+                                ) {
+                                    cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
+                                    cr.set_line_width(line_width);
+                                    cr.move_to(cx0, cy0);
+                                    cr.line_to(cx1, cy1);
+                                    let _ = cr.stroke();
+                                }
                             }
                         };
 
