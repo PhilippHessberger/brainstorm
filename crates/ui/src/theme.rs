@@ -106,17 +106,6 @@ impl ThemeConfig {
         rc.grid_coarse_color = self.grid_color;
     }
 
-    pub fn custom_swatch_css(rgb: [f32; 3]) -> String {
-        let bg = css_rgb(rgb);
-        let fg = contrasting_fg(rgb);
-        format!(
-            ".swatch-custom {{
-                background-color: {bg};
-                color: {fg};
-            }}"
-        )
-    }
-
     #[allow(clippy::wrong_self_convention)]
     pub fn to_css(&self) -> String {
         let canvas_bg = css_rgb(self.bg_color);
@@ -247,12 +236,37 @@ impl ThemeConfig {
             .theme-dot-ui-fg {{ background-color: {ui_fg}; }}
             .theme-dot-ui-accent {{ background-color: {ui_accent}; }}
             .floating-toolbar {{
+                background-color: transparent;
+                color: {ui_fg};
+                border: none;
+                box-shadow: none;
+                padding: 0;
+            }}
+            .floating-toolbar-banner {{
                 background-color: {toolbar_bg};
                 color: {ui_fg};
                 border-radius: 14px;
-                padding: 5px 8px;
+                padding: 5px 10px;
                 border: 1px solid {border_subtle};
                 box-shadow: 0 4px 16px {shadow_color};
+            }}
+            .hidden-tray {{
+                opacity: 0.65;
+            }}
+            @keyframes hex-wiggle {{
+                0% {{ transform: rotate(-2.5deg); }}
+                50% {{ transform: rotate(2.5deg); }}
+                100% {{ transform: rotate(-2.5deg); }}
+            }}
+            .hex-tile-wiggle {{
+                animation: hex-wiggle 0.24s ease-in-out infinite;
+            }}
+            .hex-tile-wiggle-alt {{
+                animation: hex-wiggle 0.24s ease-in-out -0.12s infinite;
+            }}
+            .hex-tile-dragging {{
+                animation: hex-wiggle 0.16s ease-in-out infinite;
+                opacity: 0.85;
             }}
             .floating-toolbar-editing {{
                 border: 2px dashed {ui_accent};
@@ -506,6 +520,11 @@ mod tests {
             ".brainstorm-statusbar",
             ".brainstorm-debug-panel",
             ".floating-toolbar",
+            ".floating-toolbar-banner",
+            ".hidden-tray",
+            ".hex-tile-wiggle",
+            ".hex-tile-wiggle-alt",
+            ".hex-tile-dragging",
             ".floating-toolbar-editing",
             ".floating-toolbar .edit-drop-zone",
             ".floating-toolbar .tool-cell",
