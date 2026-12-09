@@ -46,6 +46,7 @@ pub struct GpuRenderer {
 
     pub instances: Vec<CapsuleInstance>,
     pub poly_verts: Vec<PolyVertex>,
+    queried_entries: Vec<(u64, usize)>,
 }
 
 struct GridUniforms {
@@ -280,6 +281,7 @@ impl GpuRenderer {
             poly_locs,
             instances: Vec::new(),
             poly_verts: Vec::new(),
+            queried_entries: Vec::new(),
         })
     }
 
@@ -676,10 +678,15 @@ impl GpuRenderer {
                 }
             };
 
-            for stroke in state.query_viewport(viewport_world) {
-                stats.strokes_queried += 1;
-                process_stroke(stroke, None);
+            let mut queried = std::mem::take(&mut self.queried_entries);
+            state.query_viewport_sorted_slots(viewport_world, &mut queried);
+            for &(_, slot) in &queried {
+                if let Some(stroke) = state.stroke_by_slot(slot) {
+                    stats.strokes_queried += 1;
+                    process_stroke(stroke, None);
+                }
             }
+            self.queried_entries = queried;
 
             if let Some(active) = &state.active_stroke {
                 process_stroke(active, Some(0.0));

@@ -578,6 +578,25 @@ impl CanvasState {
             .filter_map(move |entry| self.strokes.get(entry.slot).and_then(|s| s.as_ref()))
     }
 
+    /// Queries all strokes intersecting `viewport` and fills `out` with `(stroke_id, slot)`
+    /// sorted strictly ascending by `stroke_id` (chronological draw order, newest on top).
+    /// Reuses `out`'s capacity for zero heap allocations per frame.
+    pub fn query_viewport_sorted_slots(&self, viewport: BBox, out: &mut Vec<(u64, usize)>) {
+        out.clear();
+        let env = rstar::AABB::from_corners(
+            [viewport.min_x, viewport.min_y],
+            [viewport.max_x, viewport.max_y],
+        );
+        for entry in self.rtree.locate_in_envelope_intersecting(&env) {
+            out.push((entry.id, entry.slot));
+        }
+        out.sort_unstable_by_key(|&(id, _)| id);
+    }
+
+    pub fn stroke_by_slot(&self, slot: usize) -> Option<&Stroke> {
+        self.strokes.get(slot).and_then(|s| s.as_ref())
+    }
+
     pub fn generate_stress_test_strokes(&mut self, count: usize) {
         if count == 0 {
             return;

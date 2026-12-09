@@ -133,6 +133,14 @@ fn init_gpu_state(area: &GLArea) -> Option<GpuState> {
 }
 
 fn is_pointer_fallback(gesture: &GestureDrag) -> bool {
+    // Never treat stylus/tablet events (which carry a DeviceTool) as mouse fallback.
+    if gesture
+        .current_event()
+        .and_then(|ev| ev.device_tool())
+        .is_some()
+    {
+        return false;
+    }
     gesture.device().is_some_and(|device| {
         matches!(
             device.source(),
@@ -1002,6 +1010,7 @@ fn build_ui(app: &Application) {
     // Stylus Gesture
     let stylus = GestureStylus::new();
     let stylus_erasing = Rc::new(Cell::new(false));
+    let stylus_active = Rc::new(Cell::new(false));
     {
         let gl_area_prox = gl_area.clone();
         stylus.connect_proximity(move |_gesture, _x, _y| {
@@ -1018,8 +1027,12 @@ fn build_ui(app: &Application) {
         let active_color = Rc::clone(&active_color);
         let pen_screen_width = Rc::clone(&pen_screen_width);
         let stylus_erasing = Rc::clone(&stylus_erasing);
+        let stylus_active = Rc::clone(&stylus_active);
 
         stylus.connect_down(move |gesture, x, y| {
+            // Claim sequence so GestureDrag (mouse fallback) never fires concurrently for stylus events.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            stylus_active.set(true);
             gl_area.set_cursor_from_name(Some("none"));
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
 
@@ -1030,7 +1043,11 @@ fn build_ui(app: &Application) {
             let zoom = state.camera.zoom;
             drop(state);
 
+            let side_button_held = gesture
+                .current_event_state()
+                .intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
             let is_eraser = active_tool.get() == ActiveTool::Eraser
+                || side_button_held
                 || gesture
                     .device_tool()
                     .is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
@@ -1126,8 +1143,10 @@ fn build_ui(app: &Application) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
         let stylus_erasing = Rc::clone(&stylus_erasing);
+        let stylus_active = Rc::clone(&stylus_active);
 
         stylus.connect_up(move |gesture, x, y| {
+            stylus_active.set(false);
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
             let state = canvas_state.borrow();
             let vw = gl_area.width() as f64;
@@ -1189,9 +1208,10 @@ fn build_ui(app: &Application) {
         let pen_screen_width = Rc::clone(&pen_screen_width);
         let drag_erasing = Rc::clone(&drag_erasing);
         let drag_panning = Rc::clone(&drag_panning);
+        let stylus_active = Rc::clone(&stylus_active);
 
         drag.connect_drag_begin(move |gesture, x, y| {
-            if !is_pointer_fallback(gesture) {
+            if stylus_active.get() || !is_pointer_fallback(gesture) {
                 return;
             }
 
@@ -1254,9 +1274,10 @@ fn build_ui(app: &Application) {
         let last_pan_offset = Rc::clone(&last_pan_offset);
         let drag_erasing = Rc::clone(&drag_erasing);
         let drag_panning = Rc::clone(&drag_panning);
+        let stylus_active = Rc::clone(&stylus_active);
 
         drag.connect_drag_update(move |gesture, offset_x, offset_y| {
-            if !is_pointer_fallback(gesture) {
+            if stylus_active.get() || !is_pointer_fallback(gesture) {
                 return;
             }
 
@@ -1308,9 +1329,10 @@ fn build_ui(app: &Application) {
         let status_label = status_label.clone();
         let drag_erasing = Rc::clone(&drag_erasing);
         let drag_panning = Rc::clone(&drag_panning);
+        let stylus_active = Rc::clone(&stylus_active);
 
         drag.connect_drag_end(move |gesture, offset_x, offset_y| {
-            if !is_pointer_fallback(gesture) {
+            if stylus_active.get() || !is_pointer_fallback(gesture) {
                 return;
             }
 
