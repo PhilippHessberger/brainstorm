@@ -186,7 +186,9 @@ fn build_ui(app: &Application) {
         gl_area_clone_q.queue_render();
         if debug_panel_ref.is_visible() {
             if let Some(ref o_area) = *overview_gl_area_ref_q.borrow() {
-                o_area.queue_render();
+                if o_area.is_mapped() && o_area.width() > 0 && o_area.height() > 0 {
+                    o_area.queue_render();
+                }
             }
         }
     });
@@ -194,18 +196,13 @@ fn build_ui(app: &Application) {
     // Toggle button action
     {
         let debug_panel = debug_panel.clone();
-        let queue_both = Rc::clone(&queue_both);
         debug_toggle.connect_toggled(move |btn| {
-            let active = btn.is_active();
-            debug_panel.set_visible(active);
-            if active {
-                queue_both();
-            }
+            debug_panel.set_visible(btn.is_active());
         });
     }
 
     // ==================== SECTION 1: Overview (Minimap) ====================
-    let overview_label = Label::new(Some("Overview (Fixed / Independent Camera)"));
+    let overview_label = Label::new(Some("Overview (folgt Hauptzentrum)"));
     overview_label.set_xalign(0.0);
     debug_panel.append(&overview_label);
 
@@ -253,7 +250,7 @@ fn build_ui(app: &Application) {
         let overview_zoom_label = overview_zoom_label.clone();
         overview_zoom_reset_btn.connect_clicked(move |_| {
             let mut cam = overview_camera.borrow_mut();
-            cam.reset();
+            cam.zoom = 1.0;
             overview_zoom_label.set_text(&format!("Zoom: {}", format_zoom(cam.zoom)));
             overview_gl_area.queue_render();
         });
@@ -301,9 +298,11 @@ fn build_ui(app: &Application) {
 
                 if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
                     let main_cam = state.camera;
+                    let mut ov_cam = *overview_camera.borrow();
+                    ov_cam.center = main_cam.center;
                     gpu.renderer.render_with_options(
                         &state,
-                        Some(&overview_camera.borrow()),
+                        Some(&ov_cam),
                         Some(main_viewport_world),
                         Some((&main_cam, main_viewport_world)),
                         &render_config.borrow(),
@@ -340,6 +339,9 @@ fn build_ui(app: &Application) {
         "Camera: zoom=1.00x, center=(0.0, 0.0)\nStrokes: total=0, full=0, hint=0, culled=0\nGPU: capsules=0, mega_tris=0",
     ));
     stats_label.set_xalign(0.0);
+    stats_label.set_width_chars(38);
+    stats_label.set_max_width_chars(42);
+    stats_label.set_wrap(true);
     stats_label.set_selectable(true);
 
     let stats_frame = Frame::new(None);
@@ -406,6 +408,19 @@ fn build_ui(app: &Application) {
         render_config.borrow().mega_poly_radius_px,
     );
 
+    cull_row.set_tooltip_text(Some(
+        "Striche, die auf dem Bildschirm kleiner als dieser Wert sind, werden komplett übersprungen (Performance).",
+    ));
+    dot_row.set_tooltip_text(Some(
+        "Striche zwischen Cull und diesem Wert werden beim Rauszoomen als kleiner blauer Hinweis-Punkt gezeichnet.",
+    ));
+    seg_row.set_tooltip_text(Some(
+        "Zwischenpunkte eines Strichs, die näher als dieser Pixel-Abstand beieinanderliegen, werden beim Zeichnen übersprungen.",
+    ));
+    mega_row.set_tooltip_text(Some(
+        "Ab diesem Strich-Radius (in Pixeln) wechselt der Renderer von runden SDF-Kapseln auf exakte f64-Polygone.",
+    ));
+
     debug_panel.append(&cull_row);
     debug_panel.append(&dot_row);
     debug_panel.append(&seg_row);
@@ -413,11 +428,31 @@ fn build_ui(app: &Application) {
 
     let show_grid_check = CheckButton::with_label("Show Grid");
     show_grid_check.set_active(render_config.borrow().show_grid);
+    show_grid_check.set_tooltip_text(Some(
+        "Blendet das adaptive Infinite-Zoom-Punktraster im Hintergrund ein oder aus.",
+    ));
     debug_panel.append(&show_grid_check);
 
-    let color_lod_check = CheckButton::with_label("Color by LOD (Orange=MegaPoly)");
+    let color_lod_check = CheckButton::with_label("Color by LOD");
     color_lod_check.set_active(render_config.borrow().color_by_lod);
+    color_lod_check.set_tooltip_text(Some(
+        "Färbt Striche nach ihrem aktiven Render-Modus/LOD-Level ein (siehe Legende darunter).",
+    ));
     debug_panel.append(&color_lod_check);
+
+    let legend_label = Label::new(None);
+    legend_label.set_xalign(0.0);
+    legend_label.set_wrap(true);
+    legend_label.set_markup(
+        "<span size='small'>\
+        <span foreground='#1a8c33'>■</span> <b>Grün:</b> SDF-Capsule (Voll)\n\
+        <span foreground='#eb6b0d'>■</span> <b>Orange:</b> Mega-Poly-Fallback\n\
+        <span foreground='#2673f2'>■</span> <b>Blau:</b> DotHint (Winzig)\n\
+        <span foreground='#888888'>■</span> <b>Grau (Overview):</b> Culled\n\
+        <span foreground='#e62626'>■</span> <b>Rot:</b> Hauptkamera-Ausschnitt\
+        </span>",
+    );
+    debug_panel.append(&legend_label);
 
     let reset_defaults_btn = Button::with_label("Reset Defaults");
     debug_panel.append(&reset_defaults_btn);
@@ -515,6 +550,7 @@ fn build_ui(app: &Application) {
         let render_config = Rc::clone(&render_config);
         let stats_label = stats_label.clone();
         let debug_panel = debug_panel.clone();
+        let last_stats_text = Rc::new(RefCell::new(String::new()));
 
         gl_area.connect_render(move |area, _context| {
             let vw = area.width() as f64;
@@ -549,7 +585,13 @@ fn build_ui(app: &Application) {
                             stats.capsule_instances,
                             stats.poly_triangles,
                         );
-                        stats_label.set_text(&stats_text);
+                        if *last_stats_text.borrow() != stats_text {
+                            *last_stats_text.borrow_mut() = stats_text.clone();
+                            let label = stats_label.clone();
+                            glib::idle_add_local_once(move || {
+                                label.set_text(&stats_text);
+                            });
+                        }
                     }
                 }
             }
