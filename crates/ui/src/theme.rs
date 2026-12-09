@@ -128,6 +128,7 @@ impl ThemeConfig {
         let toolbar_bg = css_rgba(self.ui_bg, 0.94);
         let border_subtle = css_rgba(self.ui_fg, 0.14);
         let border_strong = css_rgba(self.ui_fg, 0.24);
+        let ui_border = css_rgba(self.ui_fg, 0.28);
         let hover_bg = css_rgba(self.ui_fg, 0.09);
         let active_bg = css_rgba(self.ui_accent, 0.18);
         let sep_color = css_rgba(self.ui_fg, 0.16);
@@ -155,6 +156,13 @@ impl ThemeConfig {
                 color: {ui_fg};
                 border-bottom: 1px solid {border_subtle};
                 box-shadow: none;
+                min-height: 28px;
+                padding: 0 6px;
+            }}
+            headerbar.brainstorm-header windowcontrols button {{
+                min-height: 22px;
+                min-width: 22px;
+                padding: 0;
             }}
             headerbar.brainstorm-header button,
             headerbar.brainstorm-header togglebutton,
@@ -249,10 +257,10 @@ impl ThemeConfig {
             .floating-toolbar-editing {{
                 border: 2px dashed {ui_accent};
             }}
-            .edit-drop-zone {{
-                border: 1px dashed {ui_accent};
-                border-radius: 8px;
-                padding: 4px 10px;
+            .floating-toolbar .edit-drop-zone {{
+                border: 1.5px dashed {ui_accent};
+                border-radius: 9px;
+                padding: 0;
             }}
             .floating-toolbar separator {{
                 background-color: {sep_color};
@@ -268,44 +276,80 @@ impl ThemeConfig {
             .floating-toolbar .drag-handle:hover {{
                 opacity: 0.9;
             }}
-            .floating-toolbar .tool-btn {{
-                min-width: 30px;
-                min-height: 30px;
-                border-radius: 8px;
-                padding: 2px 5px;
+            .floating-toolbar .tool-cell {{
+                min-width: 34px;
+                min-height: 34px;
+                padding: 0;
+                border-radius: 9px;
+                border: 1.5px solid {ui_border};
+                color: {ui_fg};
+                background-image: none;
+                box-shadow: none;
+            }}
+            .floating-toolbar .tool-cell:not(.color-cell) {{
+                background-color: transparent;
+            }}
+            .floating-toolbar .tool-cell:hover {{
+                border-color: {ui_fg};
+            }}
+            .floating-toolbar .tool-cell:not(.color-cell):hover {{
+                background-color: {hover_bg};
+            }}
+            .floating-toolbar .tool-cell:checked {{
+                border: 2px solid {ui_accent};
+                box-shadow: 0 0 0 1.5px {ui_accent} inset;
+            }}
+            .floating-toolbar .tool-cell:not(.color-cell):checked {{
+                background-color: {ui_accent};
+                color: {accent_fg};
+            }}
+            .floating-toolbar .tool-cell:disabled {{
+                opacity: 0.35;
+            }}
+            .floating-toolbar menubutton.tool-cell {{
+                min-width: 0;
+                min-height: 0;
+                padding: 0;
+                border: none;
+                background-color: transparent;
+                box-shadow: none;
+            }}
+            .floating-toolbar menubutton.tool-cell > button {{
+                min-width: 34px;
+                min-height: 34px;
+                padding: 0;
+                border-radius: 9px;
+                border: 1.5px solid {ui_border};
                 color: {ui_fg};
                 background-color: transparent;
                 background-image: none;
-                border: 1px solid transparent;
                 box-shadow: none;
             }}
-            .floating-toolbar .tool-btn:hover {{
+            .floating-toolbar menubutton.tool-cell > button:hover {{
                 background-color: {hover_bg};
-                border-color: {border_subtle};
-            }}
-            .floating-toolbar .tool-btn:checked {{
-                background-color: {ui_accent};
-                color: {accent_fg};
-                border-color: {ui_accent};
-            }}
-            .floating-toolbar .tool-btn:disabled {{
-                opacity: 0.35;
-            }}
-            .swatch {{
-                min-width: 22px;
-                min-height: 22px;
-                padding: 0;
-                border-radius: 50%;
-                border: 2px solid {border_strong};
-                background-image: none;
-                box-shadow: none;
-            }}
-            .swatch:hover {{
                 border-color: {ui_fg};
             }}
-            .swatch:checked {{
+            .floating-toolbar menubutton.tool-cell > button:checked {{
+                background-color: {ui_accent};
+                color: {accent_fg};
                 border: 2px solid {ui_accent};
-                box-shadow: 0 0 0 2px {ring_inner} inset;
+                box-shadow: 0 0 0 1.5px {ui_accent} inset;
+            }}
+            .floating-toolbar .color-cell {{
+                min-width: 34px;
+                min-height: 34px;
+                padding: 0;
+                border-radius: 9px;
+                background-image: none;
+                border: 1.5px solid {ui_border};
+                box-shadow: none;
+            }}
+            .floating-toolbar .color-cell:hover {{
+                border-color: {ui_fg};
+            }}
+            .floating-toolbar .color-cell:checked {{
+                border: 2px solid {ui_accent};
+                box-shadow: 0 0 0 1.5px {ui_accent} inset, 0 0 0 3px {ring_inner} inset;
             }}
             .swatch-black {{ background-color: #1a1a1a; }}
             .swatch-blue {{ background-color: #1c5ed6; }}
@@ -463,10 +507,10 @@ mod tests {
             ".brainstorm-debug-panel",
             ".floating-toolbar",
             ".floating-toolbar-editing",
-            ".edit-drop-zone",
-            ".floating-toolbar .tool-btn",
+            ".floating-toolbar .edit-drop-zone",
+            ".floating-toolbar .tool-cell",
+            ".floating-toolbar .color-cell",
             ".floating-toolbar .drag-handle",
-            ".swatch",
             ".swatch-custom",
         ] {
             assert!(css.contains(selector), "missing selector {selector}");

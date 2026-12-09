@@ -6,8 +6,17 @@ pub enum ToolItemId {
     Pen,
     Eraser,
     Select,
-    Colors,
-    Sizes,
+    ColorBlack,
+    ColorBlue,
+    ColorRed,
+    ColorGreen,
+    ColorOrange,
+    ColorPurple,
+    ColorWhite,
+    ColorCustom,
+    SizeSmall,
+    SizeMedium,
+    SizeLarge,
     Undo,
     Redo,
     ResetView,
@@ -16,6 +25,7 @@ pub enum ToolItemId {
     Save,
     Insert,
     Theme,
+    Fullscreen,
     Debug,
 }
 
@@ -25,8 +35,17 @@ impl ToolItemId {
             Self::Pen => "Pen",
             Self::Eraser => "Eraser",
             Self::Select => "Select",
-            Self::Colors => "Colors",
-            Self::Sizes => "Sizes",
+            Self::ColorBlack => "ColorBlack",
+            Self::ColorBlue => "ColorBlue",
+            Self::ColorRed => "ColorRed",
+            Self::ColorGreen => "ColorGreen",
+            Self::ColorOrange => "ColorOrange",
+            Self::ColorPurple => "ColorPurple",
+            Self::ColorWhite => "ColorWhite",
+            Self::ColorCustom => "ColorCustom",
+            Self::SizeSmall => "SizeSmall",
+            Self::SizeMedium => "SizeMedium",
+            Self::SizeLarge => "SizeLarge",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::ResetView => "ResetView",
@@ -35,6 +54,7 @@ impl ToolItemId {
             Self::Save => "Save",
             Self::Insert => "Insert",
             Self::Theme => "Theme",
+            Self::Fullscreen => "Fullscreen",
             Self::Debug => "Debug",
         }
     }
@@ -45,8 +65,17 @@ impl ToolItemId {
             "Pen" => Some(Self::Pen),
             "Eraser" => Some(Self::Eraser),
             "Select" => Some(Self::Select),
-            "Colors" => Some(Self::Colors),
-            "Sizes" => Some(Self::Sizes),
+            "ColorBlack" => Some(Self::ColorBlack),
+            "ColorBlue" => Some(Self::ColorBlue),
+            "ColorRed" => Some(Self::ColorRed),
+            "ColorGreen" => Some(Self::ColorGreen),
+            "ColorOrange" => Some(Self::ColorOrange),
+            "ColorPurple" => Some(Self::ColorPurple),
+            "ColorWhite" => Some(Self::ColorWhite),
+            "ColorCustom" => Some(Self::ColorCustom),
+            "SizeSmall" => Some(Self::SizeSmall),
+            "SizeMedium" => Some(Self::SizeMedium),
+            "SizeLarge" => Some(Self::SizeLarge),
             "Undo" => Some(Self::Undo),
             "Redo" => Some(Self::Redo),
             "ResetView" => Some(Self::ResetView),
@@ -55,6 +84,7 @@ impl ToolItemId {
             "Save" => Some(Self::Save),
             "Insert" => Some(Self::Insert),
             "Theme" => Some(Self::Theme),
+            "Fullscreen" => Some(Self::Fullscreen),
             "Debug" => Some(Self::Debug),
             _ => None,
         }
@@ -67,7 +97,7 @@ pub struct ToolbarConfig {
     pub x: i32,
     pub y: i32,
     pub vertical: bool,
-    pub items: Vec<ToolItemId>,
+    pub rows: Vec<Vec<ToolItemId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,32 +113,46 @@ impl Default for ToolbarLayout {
                 ToolbarConfig {
                     id: 1,
                     x: 16,
-                    y: 14,
+                    y: 12,
                     vertical: false,
-                    items: vec![
-                        ToolItemId::Pen,
-                        ToolItemId::Eraser,
-                        ToolItemId::Select,
-                        ToolItemId::Colors,
-                        ToolItemId::Sizes,
-                        ToolItemId::Undo,
-                        ToolItemId::Redo,
-                        ToolItemId::ResetView,
-                        ToolItemId::Clear,
+                    rows: vec![
+                        vec![
+                            ToolItemId::Pen,
+                            ToolItemId::Eraser,
+                            ToolItemId::Select,
+                            ToolItemId::SizeSmall,
+                            ToolItemId::SizeMedium,
+                            ToolItemId::SizeLarge,
+                            ToolItemId::Undo,
+                            ToolItemId::Redo,
+                            ToolItemId::ResetView,
+                            ToolItemId::Clear,
+                        ],
+                        vec![
+                            ToolItemId::ColorBlack,
+                            ToolItemId::ColorBlue,
+                            ToolItemId::ColorRed,
+                            ToolItemId::ColorGreen,
+                            ToolItemId::ColorOrange,
+                            ToolItemId::ColorPurple,
+                            ToolItemId::ColorWhite,
+                            ToolItemId::ColorCustom,
+                        ],
                     ],
                 },
                 ToolbarConfig {
                     id: 2,
-                    x: 740,
-                    y: 14,
+                    x: 480,
+                    y: 12,
                     vertical: false,
-                    items: vec![
+                    rows: vec![vec![
                         ToolItemId::Open,
                         ToolItemId::Save,
                         ToolItemId::Insert,
                         ToolItemId::Theme,
+                        ToolItemId::Fullscreen,
                         ToolItemId::Debug,
-                    ],
+                    ]],
                 },
             ],
             next_id: 3,
@@ -120,44 +164,77 @@ impl ToolbarLayout {
     pub fn move_item(
         &mut self,
         item: ToolItemId,
-        target_toolbar_id: u64,
+        target_tb_id: u64,
+        target_row: usize,
         insert_before: Option<ToolItemId>,
     ) {
         if insert_before == Some(item) {
             return;
         }
-        if !self.toolbars.iter().any(|tb| tb.id == target_toolbar_id) {
+        if !self.toolbars.iter().any(|tb| tb.id == target_tb_id) {
             return;
         }
 
+        // Remove `item` from all rows without pruning target's empty rows yet,
+        // so `target_row` still addresses the intended row index.
         for tb in &mut self.toolbars {
-            tb.items.retain(|&existing| existing != item);
-        }
-
-        if let Some(target) = self
-            .toolbars
-            .iter_mut()
-            .find(|tb| tb.id == target_toolbar_id)
-        {
-            if let Some(before_item) = insert_before {
-                if let Some(pos) = target.items.iter().position(|&x| x == before_item) {
-                    target.items.insert(pos, item);
-                } else {
-                    target.items.push(item);
-                }
-            } else {
-                target.items.push(item);
+            for row in &mut tb.rows {
+                row.retain(|&existing| existing != item);
             }
         }
 
-        self.toolbars.retain(|tb| !tb.items.is_empty());
+        if let Some(target) = self.toolbars.iter_mut().find(|tb| tb.id == target_tb_id) {
+            if target.rows.is_empty() {
+                target.rows.push(vec![item]);
+            } else {
+                let row_idx = target_row.min(target.rows.len() - 1);
+                let row = &mut target.rows[row_idx];
+                if let Some(before_item) = insert_before {
+                    if let Some(pos) = row.iter().position(|&x| x == before_item) {
+                        row.insert(pos, item);
+                    } else {
+                        row.push(item);
+                    }
+                } else {
+                    row.push(item);
+                }
+            }
+        }
+
+        for tb in &mut self.toolbars {
+            tb.rows.retain(|row| !row.is_empty());
+        }
+        self.toolbars.retain(|tb| !tb.rows.is_empty());
+    }
+
+    pub fn merge_toolbars(&mut self, source_id: u64, target_id: u64) -> bool {
+        if source_id == target_id {
+            return false;
+        }
+        if !self.toolbars.iter().any(|tb| tb.id == target_id) {
+            return false;
+        }
+        let Some(src_idx) = self.toolbars.iter().position(|tb| tb.id == source_id) else {
+            return false;
+        };
+
+        let source = self.toolbars.remove(src_idx);
+        if let Some(target) = self.toolbars.iter_mut().find(|tb| tb.id == target_id) {
+            target
+                .rows
+                .extend(source.rows.into_iter().filter(|row| !row.is_empty()));
+        }
+        true
     }
 
     pub fn split_item_to_new_toolbar(&mut self, item: ToolItemId, x: i32, y: i32) -> u64 {
         for tb in &mut self.toolbars {
-            tb.items.retain(|&existing| existing != item);
+            for row in &mut tb.rows {
+                row.retain(|&existing| existing != item);
+            }
+            tb.rows.retain(|row| !row.is_empty());
         }
-        self.toolbars.retain(|tb| !tb.items.is_empty());
+        self.toolbars.retain(|tb| !tb.rows.is_empty());
 
         let new_id = self.next_id;
         self.next_id += 1;
@@ -166,7 +243,7 @@ impl ToolbarLayout {
             x,
             y,
             vertical: false,
-            items: vec![item],
+            rows: vec![vec![item]],
         });
         new_id
     }
@@ -223,14 +300,23 @@ impl ToolbarLayout {
     fn to_conf_string(&self) -> String {
         let mut out = String::new();
         for tb in &self.toolbars {
-            if tb.items.is_empty() {
+            let non_empty_rows: Vec<&Vec<ToolItemId>> =
+                tb.rows.iter().filter(|r| !r.is_empty()).collect();
+            if non_empty_rows.is_empty() {
                 continue;
             }
             let orient = if tb.vertical { "v" } else { "h" };
-            out.push_str(&format!("{},{},{}", tb.x, tb.y, orient));
-            for item in &tb.items {
-                out.push(',');
-                out.push_str(item.as_str());
+            out.push_str(&format!("v2;{};{};{};", tb.x, tb.y, orient));
+            for (r_idx, row) in non_empty_rows.iter().enumerate() {
+                if r_idx > 0 {
+                    out.push('|');
+                }
+                for (i_idx, item) in row.iter().enumerate() {
+                    if i_idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(item.as_str());
+                }
             }
             out.push('\n');
         }
@@ -244,10 +330,16 @@ impl ToolbarLayout {
 
         for line in contents.lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with('#') || !line.starts_with("v2;") {
                 continue;
             }
-            let mut parts = line.split(',');
+            let mut parts = line.split(';');
+            let Some(version) = parts.next() else {
+                continue;
+            };
+            if version != "v2" {
+                continue;
+            }
             let Some(x_str) = parts.next() else {
                 continue;
             };
@@ -257,6 +349,12 @@ impl ToolbarLayout {
             let Some(orient_str) = parts.next() else {
                 continue;
             };
+            let Some(rows_str) = parts.next() else {
+                continue;
+            };
+            if parts.next().is_some() {
+                continue;
+            }
 
             let Ok(x) = x_str.trim().parse::<i32>() else {
                 continue;
@@ -270,22 +368,28 @@ impl ToolbarLayout {
                 _ => continue,
             };
 
-            let mut items = Vec::new();
-            for item_str in parts {
-                if let Some(item) = ToolItemId::from_str(item_str) {
-                    if seen.insert(item) {
-                        items.push(item);
+            let mut rows = Vec::new();
+            for row_str in rows_str.split('|') {
+                let mut row = Vec::new();
+                for item_str in row_str.split(',') {
+                    if let Some(item) = ToolItemId::from_str(item_str) {
+                        if seen.insert(item) {
+                            row.push(item);
+                        }
                     }
+                }
+                if !row.is_empty() {
+                    rows.push(row);
                 }
             }
 
-            if !items.is_empty() {
+            if !rows.is_empty() {
                 toolbars.push(ToolbarConfig {
                     id: next_id,
                     x,
                     y,
                     vertical,
-                    items,
+                    rows,
                 });
                 next_id += 1;
             }
@@ -304,46 +408,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn move_item_within_same_toolbar() {
+    fn move_item_within_row_between_rows_and_between_toolbars() {
         let mut layout = ToolbarLayout::default();
-        layout.move_item(ToolItemId::Clear, 1, Some(ToolItemId::Pen));
+
+        // Within row 0 of toolbar 1
+        layout.move_item(ToolItemId::Clear, 1, 0, Some(ToolItemId::Pen));
         assert_eq!(
-            layout.toolbars[0].items,
+            layout.toolbars[0].rows[0],
             vec![
                 ToolItemId::Clear,
                 ToolItemId::Pen,
                 ToolItemId::Eraser,
                 ToolItemId::Select,
-                ToolItemId::Colors,
-                ToolItemId::Sizes,
+                ToolItemId::SizeSmall,
+                ToolItemId::SizeMedium,
+                ToolItemId::SizeLarge,
                 ToolItemId::Undo,
                 ToolItemId::Redo,
                 ToolItemId::ResetView,
             ]
         );
 
-        layout.move_item(ToolItemId::Clear, 1, None);
+        // Move to end of row 1 of toolbar 1
+        layout.move_item(ToolItemId::Clear, 1, 1, None);
+        assert!(!layout.toolbars[0].rows[0].contains(&ToolItemId::Clear));
         assert_eq!(
-            layout.toolbars[0].items,
-            ToolbarLayout::default().toolbars[0].items
+            layout.toolbars[0].rows[1].last().copied(),
+            Some(ToolItemId::Clear)
         );
+
+        // Split out a single item into toolbar 3, then move it back into toolbar 1 row 0.
+        // Toolbar 3 must be cleaned up automatically.
+        let new_id = layout.split_item_to_new_toolbar(ToolItemId::Debug, 300, 100);
+        assert_eq!(layout.toolbars.len(), 3);
+        layout.move_item(ToolItemId::Debug, 1, 0, Some(ToolItemId::Undo));
+        assert_eq!(layout.toolbars.len(), 2);
+        assert!(layout.toolbars.iter().all(|tb| tb.id != new_id));
+        let pos = layout.toolbars[0].rows[0]
+            .iter()
+            .position(|&i| i == ToolItemId::Debug);
+        assert_eq!(pos, Some(6));
     }
 
     #[test]
-    fn move_item_between_toolbars_and_removes_empty() {
+    fn merge_toolbars_creates_multi_row_and_rejects_self() {
         let mut layout = ToolbarLayout::default();
-        let new_id = layout.split_item_to_new_toolbar(ToolItemId::Debug, 300, 100);
-        assert_eq!(layout.toolbars.len(), 3);
+        assert!(!layout.merge_toolbars(1, 1));
+        assert!(!layout.merge_toolbars(99, 1));
+        assert!(!layout.merge_toolbars(1, 99));
 
-        // Move the sole item of toolbar `new_id` into toolbar 1; `new_id` must be removed.
-        layout.move_item(ToolItemId::Debug, 1, Some(ToolItemId::Undo));
-        assert_eq!(layout.toolbars.len(), 2);
-        assert!(layout.toolbars.iter().all(|tb| tb.id != new_id));
-        let pos = layout.toolbars[0]
-            .items
-            .iter()
-            .position(|&i| i == ToolItemId::Debug);
-        assert_eq!(pos, Some(5));
+        // Merge toolbar 2 (1 row) into toolbar 1 (2 rows) -> 3 rows!
+        assert!(layout.merge_toolbars(2, 1));
+        assert_eq!(layout.toolbars.len(), 1);
+        assert_eq!(layout.toolbars[0].id, 1);
+        assert_eq!(layout.toolbars[0].rows.len(), 3);
+        assert_eq!(
+            layout.toolbars[0].rows[2],
+            vec![
+                ToolItemId::Open,
+                ToolItemId::Save,
+                ToolItemId::Insert,
+                ToolItemId::Theme,
+                ToolItemId::Fullscreen,
+                ToolItemId::Debug,
+            ]
+        );
+
+        // Split one item and merge it back as a 4th row
+        let split_id = layout.split_item_to_new_toolbar(ToolItemId::Debug, 200, 120);
+        assert!(layout.merge_toolbars(split_id, 1));
+        assert_eq!(layout.toolbars.len(), 1);
+        assert_eq!(layout.toolbars[0].rows.len(), 4);
+        assert_eq!(layout.toolbars[0].rows[3], vec![ToolItemId::Debug]);
     }
 
     #[test]
@@ -354,7 +490,7 @@ mod tests {
                 x: 10,
                 y: 20,
                 vertical: false,
-                items: vec![ToolItemId::Pen],
+                rows: vec![vec![ToolItemId::Pen]],
             }],
             next_id: 2,
         };
@@ -365,7 +501,7 @@ mod tests {
         assert_eq!(layout.toolbars[0].id, 2);
         assert_eq!(layout.toolbars[0].x, 200);
         assert_eq!(layout.toolbars[0].y, 120);
-        assert_eq!(layout.toolbars[0].items, vec![ToolItemId::Pen]);
+        assert_eq!(layout.toolbars[0].rows, vec![vec![ToolItemId::Pen]]);
     }
 
     #[test]
@@ -379,14 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn save_and_load_roundtrip() {
+    fn save_and_load_roundtrip_and_v1_fallback() {
         let mut layout = ToolbarLayout::default();
         let split_id = layout.split_item_to_new_toolbar(ToolItemId::Debug, 420, 88);
         layout.toggle_orientation(split_id);
         layout.set_position(1, 32, 48);
-        layout.move_item(ToolItemId::Theme, 1, Some(ToolItemId::Pen));
+        layout.move_item(ToolItemId::Theme, 1, 1, Some(ToolItemId::ColorBlack));
 
         let serialized = layout.to_conf_string();
+        assert!(serialized.lines().all(|l| l.starts_with("v2;")));
         let parsed = ToolbarLayout::from_conf_str(&serialized);
         assert_eq!(parsed, layout);
 
@@ -399,5 +536,13 @@ mod tests {
         let loaded = ToolbarLayout::load_from_path(&temp_path);
         let _ = std::fs::remove_file(&temp_path);
         assert_eq!(loaded, layout);
+
+        // Legacy v1 format without `v2;` must fall back to default layout
+        let legacy = "16,14,h,Pen,Eraser,Select,Colors,Sizes,Undo,Redo,ResetView,Clear\n\
+                      740,14,h,Open,Save,Insert,Theme,Debug\n";
+        assert_eq!(
+            ToolbarLayout::from_conf_str(legacy),
+            ToolbarLayout::default()
+        );
     }
 }

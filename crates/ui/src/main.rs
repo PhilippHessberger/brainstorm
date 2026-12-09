@@ -21,6 +21,7 @@ use toolbar::{ToolItemId, ToolbarLayout};
 const APP_ID: &str = "com.github.phil.brainstorm";
 const DEFAULT_WINDOW_TITLE: &str = "Brainstorm – GPU Infinite Canvas";
 const ERASER_SCREEN_RADIUS: f64 = 14.0;
+const CELL_HALF_STEP: i32 = 18;
 
 const PALETTE_DEFS: [(StrokeColor, &str, &str); 7] = [
     (StrokeColor::BLACK, "swatch-black", "Schwarz (1)"),
@@ -382,15 +383,42 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let toolbar_layout = Rc::new(RefCell::new(ToolbarLayout::load_or_default()));
     let toolbar_edit_mode = Rc::new(Cell::new(false));
     let active_toolbar_widgets: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::new(RefCell::new(Vec::new()));
+    let active_toolbar_entries: Rc<RefCell<Vec<(u64, gtk4::Widget)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let last_preset_color_idx = Rc::new(Cell::new(0_usize));
     let custom_color: Rc<Cell<Option<StrokeColor>>> = Rc::new(Cell::new(None));
     let using_custom_color = Rc::new(Cell::new(false));
+    let is_fullscreen = Rc::new(Cell::new(false));
     let current_undo_btn: Rc<RefCell<Option<Button>>> = Rc::new(RefCell::new(None));
     let current_redo_btn: Rc<RefCell<Option<Button>>> = Rc::new(RefCell::new(None));
     let current_pen_btn: Rc<RefCell<Option<ToggleButton>>> = Rc::new(RefCell::new(None));
     let current_eraser_btn: Rc<RefCell<Option<ToggleButton>>> = Rc::new(RefCell::new(None));
     let current_select_btn: Rc<RefCell<Option<ToggleButton>>> = Rc::new(RefCell::new(None));
-    let current_color_btns: Rc<RefCell<Vec<ToggleButton>>> = Rc::new(RefCell::new(Vec::new()));
+    let current_fullscreen_btn: Rc<RefCell<Option<Button>>> = Rc::new(RefCell::new(None));
+    let current_color_btns: Rc<RefCell<[Option<ToggleButton>; 7]>> =
+        Rc::new(RefCell::new(Default::default()));
+
+    let toggle_fullscreen = {
+        let window = window.clone();
+        let is_fullscreen = Rc::clone(&is_fullscreen);
+        let current_fullscreen_btn = Rc::clone(&current_fullscreen_btn);
+        Rc::new(move || {
+            let next = !is_fullscreen.get();
+            is_fullscreen.set(next);
+            if next {
+                window.fullscreen();
+            } else {
+                window.unfullscreen();
+            }
+            if let Some(ref btn) = *current_fullscreen_btn.borrow() {
+                btn.set_icon_name(if next {
+                    "view-restore-symbolic"
+                } else {
+                    "view-fullscreen-symbolic"
+                });
+            }
+        })
+    };
 
     // Debug Panel (Sidebar)
     let debug_panel = gtk4::Box::new(Orientation::Vertical, 8);
@@ -1589,6 +1617,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let toolbar_layout = Rc::clone(&toolbar_layout);
         let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
         let active_toolbar_widgets = Rc::clone(&active_toolbar_widgets);
+        let active_toolbar_entries = Rc::clone(&active_toolbar_entries);
         let schedule_rebuild = Rc::clone(&schedule_rebuild);
         let window = window.clone();
         let canvas_state = Rc::clone(&canvas_state);
@@ -1601,12 +1630,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
         let custom_color = Rc::clone(&custom_color);
         let using_custom_color = Rc::clone(&using_custom_color);
+        let is_fullscreen = Rc::clone(&is_fullscreen);
+        let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
         let custom_swatch_css_provider = custom_swatch_css_provider.clone();
         let current_undo_btn = Rc::clone(&current_undo_btn);
         let current_redo_btn = Rc::clone(&current_redo_btn);
         let current_pen_btn = Rc::clone(&current_pen_btn);
         let current_eraser_btn = Rc::clone(&current_eraser_btn);
         let current_select_btn = Rc::clone(&current_select_btn);
+        let current_fullscreen_btn = Rc::clone(&current_fullscreen_btn);
         let current_color_btns = Rc::clone(&current_color_btns);
         let perform_undo = Rc::clone(&perform_undo);
         let perform_redo = Rc::clone(&perform_redo);
@@ -1622,16 +1654,20 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             for old_widget in active_toolbar_widgets.borrow_mut().drain(..) {
                 canvas_overlay.remove_overlay(&old_widget);
             }
+            active_toolbar_entries.borrow_mut().clear();
             *current_undo_btn.borrow_mut() = None;
             *current_redo_btn.borrow_mut() = None;
             *current_pen_btn.borrow_mut() = None;
             *current_eraser_btn.borrow_mut() = None;
             *current_select_btn.borrow_mut() = None;
-            current_color_btns.borrow_mut().clear();
+            *current_fullscreen_btn.borrow_mut() = None;
+            *current_color_btns.borrow_mut() = Default::default();
 
             let editing = toolbar_edit_mode.get();
             let layout_snapshot = toolbar_layout.borrow().clone();
             let mut tool_group_leader: Option<ToggleButton> = None;
+            let mut color_group_leader: Option<ToggleButton> = None;
+            let mut size_group_leader: Option<ToggleButton> = None;
 
             for tb in &layout_snapshot.toolbars {
                 let orientation = if tb.vertical {
@@ -1639,7 +1675,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 } else {
                     Orientation::Horizontal
                 };
-                let floating_bar = gtk4::Box::new(orientation, 3);
+                let floating_bar = gtk4::Box::new(orientation, 4);
                 floating_bar.add_css_class("floating-toolbar");
                 if editing {
                     floating_bar.add_css_class("floating-toolbar-editing");
@@ -1652,6 +1688,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 // Drag handle (move toolbar + double-click to toggle orientation)
                 let drag_handle = Label::new(Some("⋮⋮"));
                 drag_handle.add_css_class("drag-handle");
+                drag_handle.set_halign(gtk4::Align::Center);
+                drag_handle.set_valign(gtk4::Align::Center);
                 drag_handle.set_tooltip_text(Some(
                     "Ziehen zum Verschieben · Doppelklick: Ausrichtung · Rechtsklick: Edit-Modus",
                 ));
@@ -1719,14 +1757,51 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     {
                         let drag_origin = Rc::clone(&drag_origin);
                         let floating_bar_w = floating_bar.clone();
+                        let overlay_w = canvas_overlay.clone();
                         let toolbar_layout = Rc::clone(&toolbar_layout);
+                        let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
+                        let active_toolbar_entries = Rc::clone(&active_toolbar_entries);
+                        let schedule_rebuild = Rc::clone(&schedule_rebuild);
                         bar_drag.connect_drag_end(move |_gesture, _ox, _oy| {
                             if drag_origin.get().is_some() {
                                 let nx = floating_bar_w.margin_start();
                                 let ny = floating_bar_w.margin_top();
+                                drag_origin.set(None);
+
+                                if toolbar_edit_mode.get() {
+                                    if let Some(src_bounds) =
+                                        floating_bar_w.compute_bounds(&overlay_w)
+                                    {
+                                        let merge_target = active_toolbar_entries
+                                            .borrow()
+                                            .iter()
+                                            .find(|(other_id, other_widget)| {
+                                                *other_id != tb_id
+                                                    && other_widget
+                                                        .compute_bounds(&overlay_w)
+                                                        .is_some_and(|other_bounds| {
+                                                            src_bounds
+                                                                .intersection(&other_bounds)
+                                                                .is_some()
+                                                        })
+                                            })
+                                            .map(|(other_id, _)| *other_id);
+
+                                        if let Some(target_id) = merge_target {
+                                            if toolbar_layout
+                                                .borrow_mut()
+                                                .merge_toolbars(tb_id, target_id)
+                                            {
+                                                toolbar_layout.borrow().save();
+                                                schedule_rebuild();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+
                                 toolbar_layout.borrow_mut().set_position(tb_id, nx, ny);
                                 toolbar_layout.borrow().save();
-                                drag_origin.set(None);
                             }
                         });
                     }
@@ -1765,107 +1840,144 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     floating_bar.add_controller(right_click);
                 }
 
-                // Populate items
-                for &item in &tb.items {
-                    let item_widget: gtk4::Widget = match item {
-                        ToolItemId::Pen => {
-                            let btn = ToggleButton::new();
-                            btn.set_icon_name("document-edit-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Stift (P) – Mit Stylus oder Maus zeichnen"));
-                            if let Some(ref leader) = tool_group_leader {
-                                btn.set_group(Some(leader));
-                            } else {
-                                tool_group_leader = Some(btn.clone());
-                            }
-                            btn.set_active(active_tool.get() == ActiveTool::Pen);
-                            let active_tool = Rc::clone(&active_tool);
-                            let selected_media_id = Rc::clone(&selected_media_id);
-                            let transform_drag = Rc::clone(&transform_drag);
-                            let queue_both = Rc::clone(&queue_both);
-                            btn.connect_toggled(move |b| {
-                                if b.is_active() {
-                                    active_tool.set(ActiveTool::Pen);
-                                    if selected_media_id.get().is_some() {
-                                        selected_media_id.set(None);
-                                        *transform_drag.borrow_mut() = None;
-                                        queue_both();
-                                    }
-                                }
-                            });
-                            *current_pen_btn.borrow_mut() = Some(btn.clone());
-                            btn.upcast()
-                        }
-                        ToolItemId::Eraser => {
-                            let btn = ToggleButton::new();
-                            btn.set_icon_name("edit-clear-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some(
-                                "Radierer (E) – Striche entfernen (oder Stylus-Seitentaste)",
-                            ));
-                            if let Some(ref leader) = tool_group_leader {
-                                btn.set_group(Some(leader));
-                            } else {
-                                tool_group_leader = Some(btn.clone());
-                            }
-                            btn.set_active(active_tool.get() == ActiveTool::Eraser);
-                            let active_tool = Rc::clone(&active_tool);
-                            let selected_media_id = Rc::clone(&selected_media_id);
-                            let transform_drag = Rc::clone(&transform_drag);
-                            let queue_both = Rc::clone(&queue_both);
-                            btn.connect_toggled(move |b| {
-                                if b.is_active() {
-                                    active_tool.set(ActiveTool::Eraser);
-                                    if selected_media_id.get().is_some() {
-                                        selected_media_id.set(None);
-                                        *transform_drag.borrow_mut() = None;
-                                        queue_both();
-                                    }
-                                }
-                            });
-                            *current_eraser_btn.borrow_mut() = Some(btn.clone());
-                            btn.upcast()
-                        }
-                        ToolItemId::Select => {
-                            let btn = ToggleButton::new();
-                            btn.set_icon_name("object-select-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some(
-                                "Auswählen (V) – Bilder & PDFs verschieben, skalieren, drehen, löschen",
-                            ));
-                            if let Some(ref leader) = tool_group_leader {
-                                btn.set_group(Some(leader));
-                            } else {
-                                tool_group_leader = Some(btn.clone());
-                            }
-                            btn.set_active(active_tool.get() == ActiveTool::Select);
-                            let active_tool = Rc::clone(&active_tool);
-                            btn.connect_toggled(move |b| {
-                                if b.is_active() {
-                                    active_tool.set(ActiveTool::Select);
-                                }
-                            });
-                            *current_select_btn.borrow_mut() = Some(btn.clone());
-                            btn.upcast()
-                        }
-                        ToolItemId::Colors => {
-                            let colors_box = gtk4::Box::new(orientation, 3);
-                            colors_box.set_halign(gtk4::Align::Center);
-                            colors_box.set_valign(gtk4::Align::Center);
+                // Outer honeycomb rows/columns container
+                let rows_box = gtk4::Box::new(
+                    if tb.vertical {
+                        Orientation::Horizontal
+                    } else {
+                        Orientation::Vertical
+                    },
+                    2,
+                );
 
-                            let mut color_btns: Vec<ToggleButton> =
-                                Vec::with_capacity(PALETTE_DEFS.len());
-                            for (idx, &(color, css_class, tooltip)) in
-                                PALETTE_DEFS.iter().enumerate()
-                            {
+                for (r_idx, row) in tb.rows.iter().enumerate() {
+                    let row_box = gtk4::Box::new(
+                        if tb.vertical {
+                            Orientation::Vertical
+                        } else {
+                            Orientation::Horizontal
+                        },
+                        3,
+                    );
+                    if r_idx % 2 == 1 {
+                        if tb.vertical {
+                            row_box.set_margin_top(CELL_HALF_STEP);
+                        } else {
+                            row_box.set_margin_start(CELL_HALF_STEP);
+                        }
+                    }
+
+                    for &item in row {
+                        let item_widget: gtk4::Widget = match item {
+                            ToolItemId::Pen => {
                                 let btn = ToggleButton::new();
-                                btn.add_css_class("swatch");
+                                btn.set_icon_name("document-edit-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(
+                                    "Stift (P) – Mit Stylus oder Maus zeichnen",
+                                ));
+                                if let Some(ref leader) = tool_group_leader {
+                                    btn.set_group(Some(leader));
+                                } else {
+                                    tool_group_leader = Some(btn.clone());
+                                }
+                                btn.set_active(active_tool.get() == ActiveTool::Pen);
+                                let active_tool = Rc::clone(&active_tool);
+                                let selected_media_id = Rc::clone(&selected_media_id);
+                                let transform_drag = Rc::clone(&transform_drag);
+                                let queue_both = Rc::clone(&queue_both);
+                                btn.connect_toggled(move |b| {
+                                    if b.is_active() {
+                                        active_tool.set(ActiveTool::Pen);
+                                        if selected_media_id.get().is_some() {
+                                            selected_media_id.set(None);
+                                            *transform_drag.borrow_mut() = None;
+                                            queue_both();
+                                        }
+                                    }
+                                });
+                                *current_pen_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
+                            }
+                            ToolItemId::Eraser => {
+                                let btn = ToggleButton::new();
+                                btn.set_icon_name("edit-clear-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(
+                                    "Radierer (E) – Striche entfernen (oder Stylus-Seitentaste)",
+                                ));
+                                if let Some(ref leader) = tool_group_leader {
+                                    btn.set_group(Some(leader));
+                                } else {
+                                    tool_group_leader = Some(btn.clone());
+                                }
+                                btn.set_active(active_tool.get() == ActiveTool::Eraser);
+                                let active_tool = Rc::clone(&active_tool);
+                                let selected_media_id = Rc::clone(&selected_media_id);
+                                let transform_drag = Rc::clone(&transform_drag);
+                                let queue_both = Rc::clone(&queue_both);
+                                btn.connect_toggled(move |b| {
+                                    if b.is_active() {
+                                        active_tool.set(ActiveTool::Eraser);
+                                        if selected_media_id.get().is_some() {
+                                            selected_media_id.set(None);
+                                            *transform_drag.borrow_mut() = None;
+                                            queue_both();
+                                        }
+                                    }
+                                });
+                                *current_eraser_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
+                            }
+                            ToolItemId::Select => {
+                                let btn = ToggleButton::new();
+                                btn.set_icon_name("object-select-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(
+                                    "Auswählen (V) – Bilder & PDFs verschieben, skalieren, drehen, löschen",
+                                ));
+                                if let Some(ref leader) = tool_group_leader {
+                                    btn.set_group(Some(leader));
+                                } else {
+                                    tool_group_leader = Some(btn.clone());
+                                }
+                                btn.set_active(active_tool.get() == ActiveTool::Select);
+                                let active_tool = Rc::clone(&active_tool);
+                                btn.connect_toggled(move |b| {
+                                    if b.is_active() {
+                                        active_tool.set(ActiveTool::Select);
+                                    }
+                                });
+                                *current_select_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
+                            }
+                            ToolItemId::ColorBlack
+                            | ToolItemId::ColorBlue
+                            | ToolItemId::ColorRed
+                            | ToolItemId::ColorGreen
+                            | ToolItemId::ColorOrange
+                            | ToolItemId::ColorPurple
+                            | ToolItemId::ColorWhite => {
+                                let idx = match item {
+                                    ToolItemId::ColorBlack => 0,
+                                    ToolItemId::ColorBlue => 1,
+                                    ToolItemId::ColorRed => 2,
+                                    ToolItemId::ColorGreen => 3,
+                                    ToolItemId::ColorOrange => 4,
+                                    ToolItemId::ColorPurple => 5,
+                                    ToolItemId::ColorWhite => 6,
+                                    _ => 0,
+                                };
+                                let (color, css_class, tooltip) = PALETTE_DEFS[idx];
+                                let btn = ToggleButton::new();
+                                btn.add_css_class("tool-cell");
+                                btn.add_css_class("color-cell");
                                 btn.add_css_class(css_class);
-                                btn.set_halign(gtk4::Align::Center);
-                                btn.set_valign(gtk4::Align::Center);
                                 btn.set_tooltip_text(Some(tooltip));
-                                if let Some(first) = color_btns.first() {
-                                    btn.set_group(Some(first));
+                                if let Some(ref leader) = color_group_leader {
+                                    btn.set_group(Some(leader));
+                                } else {
+                                    color_group_leader = Some(btn.clone());
                                 }
                                 if !using_custom_color.get() && last_preset_color_idx.get() == idx {
                                     btn.set_active(true);
@@ -1880,121 +1992,126 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                         using_custom_color.set(false);
                                     }
                                 });
-                                colors_box.append(&btn);
-                                color_btns.push(btn);
+                                current_color_btns.borrow_mut()[idx] = Some(btn.clone());
+                                btn.upcast()
                             }
-
-                            let custom_color_btn = ToggleButton::new();
-                            custom_color_btn.set_icon_name("color-select-symbolic");
-                            custom_color_btn.add_css_class("swatch");
-                            custom_color_btn.add_css_class("swatch-custom");
-                            custom_color_btn.set_halign(gtk4::Align::Center);
-                            custom_color_btn.set_valign(gtk4::Align::Center);
-                            custom_color_btn.set_tooltip_text(Some("Eigene Stiftfarbe wählen"));
-                            if let Some(first) = color_btns.first() {
-                                custom_color_btn.set_group(Some(first));
-                            }
-                            if using_custom_color.get() {
-                                custom_color_btn.set_active(true);
-                            }
-                            {
-                                let active_color = Rc::clone(&active_color);
-                                let custom_color = Rc::clone(&custom_color);
-                                let using_custom_color = Rc::clone(&using_custom_color);
-                                custom_color_btn.connect_toggled(move |b| {
-                                    if b.is_active() {
-                                        if let Some(c) = custom_color.get() {
-                                            active_color.set(c);
-                                            using_custom_color.set(true);
+                            ToolItemId::ColorCustom => {
+                                let custom_color_btn = ToggleButton::new();
+                                custom_color_btn.set_icon_name("color-select-symbolic");
+                                custom_color_btn.add_css_class("tool-cell");
+                                custom_color_btn.add_css_class("color-cell");
+                                custom_color_btn.add_css_class("swatch-custom");
+                                custom_color_btn.set_tooltip_text(Some("Eigene Stiftfarbe wählen"));
+                                if let Some(ref leader) = color_group_leader {
+                                    custom_color_btn.set_group(Some(leader));
+                                } else {
+                                    color_group_leader = Some(custom_color_btn.clone());
+                                }
+                                if using_custom_color.get() {
+                                    custom_color_btn.set_active(true);
+                                }
+                                {
+                                    let active_color = Rc::clone(&active_color);
+                                    let custom_color = Rc::clone(&custom_color);
+                                    let using_custom_color = Rc::clone(&using_custom_color);
+                                    custom_color_btn.connect_toggled(move |b| {
+                                        if b.is_active() {
+                                            if let Some(c) = custom_color.get() {
+                                                active_color.set(c);
+                                                using_custom_color.set(true);
+                                            }
                                         }
-                                    }
-                                });
-                            }
-                            {
-                                let window = window.clone();
-                                let active_color = Rc::clone(&active_color);
-                                let custom_color = Rc::clone(&custom_color);
-                                let using_custom_color = Rc::clone(&using_custom_color);
-                                let custom_swatch_css_provider = custom_swatch_css_provider.clone();
-                                let custom_color_btn_ref = custom_color_btn.clone();
-                                let color_btns_ref = color_btns.clone();
-                                let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
-                                custom_color_btn.connect_clicked(move |_| {
-                                    if editing {
-                                        return;
-                                    }
-                                    let cur =
-                                        custom_color.get().unwrap_or_else(|| active_color.get());
-                                    let initial_rgba = rgba_from_rgb([cur.r, cur.g, cur.b]);
-                                    let dialog = gtk4::ColorDialog::builder()
-                                        .title("Stiftfarbe wählen")
-                                        .with_alpha(false)
-                                        .modal(true)
-                                        .build();
-
+                                    });
+                                }
+                                {
+                                    let window = window.clone();
                                     let active_color = Rc::clone(&active_color);
                                     let custom_color = Rc::clone(&custom_color);
                                     let using_custom_color = Rc::clone(&using_custom_color);
                                     let custom_swatch_css_provider =
                                         custom_swatch_css_provider.clone();
-                                    let custom_color_btn_ref = custom_color_btn_ref.clone();
-                                    let color_btns_ref = color_btns_ref.clone();
+                                    let custom_color_btn_ref = custom_color_btn.clone();
+                                    let current_color_btns = Rc::clone(&current_color_btns);
                                     let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
-                                    dialog.choose_rgba(
-                                        Some(&window),
-                                        Some(&initial_rgba),
-                                        gio::Cancellable::NONE,
-                                        move |res| match res {
-                                            Ok(rgba) => {
-                                                let chosen = StrokeColor::new(
-                                                    rgba.red(),
-                                                    rgba.green(),
-                                                    rgba.blue(),
-                                                );
-                                                custom_color.set(Some(chosen));
-                                                active_color.set(chosen);
-                                                using_custom_color.set(true);
-                                                custom_swatch_css_provider.load_from_string(
-                                                    &ThemeConfig::custom_swatch_css([
-                                                        chosen.r, chosen.g, chosen.b,
-                                                    ]),
-                                                );
-                                                custom_color_btn_ref.set_active(true);
-                                            }
-                                            Err(_) => {
-                                                if custom_color.get().is_none() {
-                                                    if let Some(prev) = color_btns_ref
-                                                        .get(last_preset_color_idx.get())
-                                                    {
-                                                        prev.set_active(true);
+                                    custom_color_btn.connect_clicked(move |_| {
+                                        if editing {
+                                            return;
+                                        }
+                                        let cur = custom_color
+                                            .get()
+                                            .unwrap_or_else(|| active_color.get());
+                                        let initial_rgba = rgba_from_rgb([cur.r, cur.g, cur.b]);
+                                        let dialog = gtk4::ColorDialog::builder()
+                                            .title("Stiftfarbe wählen")
+                                            .with_alpha(false)
+                                            .modal(true)
+                                            .build();
+
+                                        let active_color = Rc::clone(&active_color);
+                                        let custom_color = Rc::clone(&custom_color);
+                                        let using_custom_color = Rc::clone(&using_custom_color);
+                                        let custom_swatch_css_provider =
+                                            custom_swatch_css_provider.clone();
+                                        let custom_color_btn_ref = custom_color_btn_ref.clone();
+                                        let current_color_btns = Rc::clone(&current_color_btns);
+                                        let last_preset_color_idx =
+                                            Rc::clone(&last_preset_color_idx);
+                                        dialog.choose_rgba(
+                                            Some(&window),
+                                            Some(&initial_rgba),
+                                            gio::Cancellable::NONE,
+                                            move |res| match res {
+                                                Ok(rgba) => {
+                                                    let chosen = StrokeColor::new(
+                                                        rgba.red(),
+                                                        rgba.green(),
+                                                        rgba.blue(),
+                                                    );
+                                                    custom_color.set(Some(chosen));
+                                                    active_color.set(chosen);
+                                                    using_custom_color.set(true);
+                                                    custom_swatch_css_provider.load_from_string(
+                                                        &ThemeConfig::custom_swatch_css([
+                                                            chosen.r, chosen.g, chosen.b,
+                                                        ]),
+                                                    );
+                                                    custom_color_btn_ref.set_active(true);
+                                                }
+                                                Err(_) => {
+                                                    if custom_color.get().is_none() {
+                                                        if let Some(Some(prev)) = current_color_btns
+                                                            .borrow()
+                                                            .get(last_preset_color_idx.get())
+                                                        {
+                                                            prev.set_active(true);
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                            colors_box.append(&custom_color_btn);
-                            *current_color_btns.borrow_mut() = color_btns;
-                            colors_box.upcast()
-                        }
-                        ToolItemId::Sizes => {
-                            let sizes_box = gtk4::Box::new(orientation, 2);
-                            sizes_box.set_halign(gtk4::Align::Center);
-                            sizes_box.set_valign(gtk4::Align::Center);
-
-                            let mut width_first: Option<ToggleButton> = None;
-                            let current_width = pen_screen_width.get();
-                            for (label, width, tooltip) in WIDTH_DEFS {
-                                let btn = ToggleButton::with_label(label);
-                                btn.add_css_class("tool-btn");
-                                btn.set_tooltip_text(Some(tooltip));
-                                if let Some(ref first) = width_first {
-                                    btn.set_group(Some(first));
-                                } else {
-                                    width_first = Some(btn.clone());
+                                            },
+                                        );
+                                    });
                                 }
-                                if (width - current_width).abs() < f64::EPSILON {
+                                custom_color_btn.upcast()
+                            }
+                            ToolItemId::SizeSmall
+                            | ToolItemId::SizeMedium
+                            | ToolItemId::SizeLarge => {
+                                let idx = match item {
+                                    ToolItemId::SizeSmall => 0,
+                                    ToolItemId::SizeMedium => 1,
+                                    ToolItemId::SizeLarge => 2,
+                                    _ => 1,
+                                };
+                                let (label, width, tooltip) = WIDTH_DEFS[idx];
+                                let btn = ToggleButton::with_label(label);
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(tooltip));
+                                if let Some(ref leader) = size_group_leader {
+                                    btn.set_group(Some(leader));
+                                } else {
+                                    size_group_leader = Some(btn.clone());
+                                }
+                                if (width - pen_screen_width.get()).abs() < f64::EPSILON {
                                     btn.set_active(true);
                                 }
                                 let pen_screen_width = Rc::clone(&pen_screen_width);
@@ -2003,171 +2120,218 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                         pen_screen_width.set(width);
                                     }
                                 });
-                                sizes_box.append(&btn);
+                                btn.upcast()
                             }
-                            sizes_box.upcast()
-                        }
-                        ToolItemId::Undo => {
-                            let btn = Button::from_icon_name("edit-undo-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Rückgängig (Strg+Z)"));
-                            btn.set_sensitive(editing || canvas_state.borrow().can_undo());
-                            let perform_undo = Rc::clone(&perform_undo);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_undo();
-                                }
-                            });
-                            *current_undo_btn.borrow_mut() = Some(btn.clone());
-                            btn.upcast()
-                        }
-                        ToolItemId::Redo => {
-                            let btn = Button::from_icon_name("edit-redo-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Wiederholen (Strg+Y)"));
-                            btn.set_sensitive(editing || canvas_state.borrow().can_redo());
-                            let perform_redo = Rc::clone(&perform_redo);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_redo();
-                                }
-                            });
-                            *current_redo_btn.borrow_mut() = Some(btn.clone());
-                            btn.upcast()
-                        }
-                        ToolItemId::ResetView => {
-                            let btn = Button::from_icon_name("view-restore-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Ansicht zurücksetzen auf 100 % (0)"));
-                            let perform_reset_view = Rc::clone(&perform_reset_view);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_reset_view();
-                                }
-                            });
-                            btn.upcast()
-                        }
-                        ToolItemId::Clear => {
-                            let btn = Button::from_icon_name("user-trash-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Alles löschen (mit Bestätigung)"));
-                            let perform_clear = Rc::clone(&perform_clear);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_clear();
-                                }
-                            });
-                            btn.upcast()
-                        }
-                        ToolItemId::Open => {
-                            let btn = Button::from_icon_name("document-open-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("Board öffnen (Strg+O)"));
-                            let perform_open = Rc::clone(&perform_open);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_open();
-                                }
-                            });
-                            btn.upcast()
-                        }
-                        ToolItemId::Save => {
-                            let btn = Button::from_icon_name("document-save-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some(
-                                "Speichern (Strg+S) · Strg+Shift+S für Speichern unter",
-                            ));
-                            let perform_save = Rc::clone(&perform_save);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_save();
-                                }
-                            });
-                            btn.upcast()
-                        }
-                        ToolItemId::Insert => {
-                            let btn = Button::from_icon_name("insert-image-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some("PDF oder Bild einfügen (Strg+I)"));
-                            let perform_insert = Rc::clone(&perform_insert);
-                            btn.connect_clicked(move |_| {
-                                if !editing {
-                                    perform_insert();
-                                }
-                            });
-                            btn.upcast()
-                        }
-                        ToolItemId::Theme => {
-                            let btn = MenuButton::builder()
-                                .icon_name("preferences-color-symbolic")
-                                .tooltip_text("Farbschema & Hintergrund anpassen")
-                                .build();
-                            btn.add_css_class("tool-btn");
-                            if !editing {
-                                btn.set_popover(Some(&build_theme_popover()));
+                            ToolItemId::Undo => {
+                                let btn = Button::from_icon_name("edit-undo-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Rückgängig (Strg+Z)"));
+                                btn.set_sensitive(editing || canvas_state.borrow().can_undo());
+                                let perform_undo = Rc::clone(&perform_undo);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_undo();
+                                    }
+                                });
+                                *current_undo_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
                             }
-                            btn.upcast()
-                        }
-                        ToolItemId::Debug => {
-                            let btn = ToggleButton::new();
-                            btn.set_icon_name("utilities-system-monitor-symbolic");
-                            btn.add_css_class("tool-btn");
-                            btn.set_tooltip_text(Some(
-                                "Debug-Ansicht & LOD-Parameter ein-/ausblenden",
-                            ));
-                            btn.set_active(debug_panel.is_visible());
-                            let debug_panel = debug_panel.clone();
-                            btn.connect_toggled(move |b| {
+                            ToolItemId::Redo => {
+                                let btn = Button::from_icon_name("edit-redo-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Wiederholen (Strg+Y)"));
+                                btn.set_sensitive(editing || canvas_state.borrow().can_redo());
+                                let perform_redo = Rc::clone(&perform_redo);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_redo();
+                                    }
+                                });
+                                *current_redo_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
+                            }
+                            ToolItemId::ResetView => {
+                                let btn = Button::from_icon_name("view-restore-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Ansicht zurücksetzen auf 100 % (0)"));
+                                let perform_reset_view = Rc::clone(&perform_reset_view);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_reset_view();
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                            ToolItemId::Clear => {
+                                let btn = Button::from_icon_name("user-trash-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Alles löschen (mit Bestätigung)"));
+                                let perform_clear = Rc::clone(&perform_clear);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_clear();
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                            ToolItemId::Open => {
+                                let btn = Button::from_icon_name("document-open-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Board öffnen (Strg+O)"));
+                                let perform_open = Rc::clone(&perform_open);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_open();
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                            ToolItemId::Save => {
+                                let btn = Button::from_icon_name("document-save-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(
+                                    "Speichern (Strg+S) · Strg+Shift+S für Speichern unter",
+                                ));
+                                let perform_save = Rc::clone(&perform_save);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_save();
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                            ToolItemId::Insert => {
+                                let btn = Button::from_icon_name("insert-image-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("PDF oder Bild einfügen (Strg+I)"));
+                                let perform_insert = Rc::clone(&perform_insert);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        perform_insert();
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                            ToolItemId::Theme => {
+                                let btn = MenuButton::builder()
+                                    .icon_name("preferences-color-symbolic")
+                                    .tooltip_text("Farbschema & Hintergrund anpassen")
+                                    .build();
+                                btn.add_css_class("tool-cell");
                                 if !editing {
-                                    debug_panel.set_visible(b.is_active());
+                                    btn.set_popover(Some(&build_theme_popover()));
                                 }
-                            });
-                            btn.upcast()
-                        }
-                    };
-
-                    if editing {
-                        let drag_source = gtk4::DragSource::new();
-                        drag_source.set_actions(gdk::DragAction::MOVE);
-                        drag_source.set_content(Some(&gdk::ContentProvider::for_value(
-                            &item.as_str().to_value(),
-                        )));
-                        drag_source.set_propagation_phase(gtk4::PropagationPhase::Capture);
-                        {
-                            let w_for_icon = item_widget.clone();
-                            drag_source.connect_drag_begin(move |source, _drag| {
-                                let paintable = gtk4::WidgetPaintable::new(Some(&w_for_icon));
-                                source.set_icon(Some(&paintable), 0, 0);
-                            });
-                        }
-                        item_widget.add_controller(drag_source);
-
-                        let item_drop =
-                            gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
-                        {
-                            let toolbar_layout = Rc::clone(&toolbar_layout);
-                            let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                            let tb_id = tb.id;
-                            item_drop.connect_drop(move |_target, value, _x, _y| {
-                                let Ok(src_str) = value.get::<String>() else {
-                                    return false;
+                                btn.upcast()
+                            }
+                            ToolItemId::Fullscreen => {
+                                let icon_name = if is_fullscreen.get() {
+                                    "view-restore-symbolic"
+                                } else {
+                                    "view-fullscreen-symbolic"
                                 };
-                                let Some(src_item) = ToolItemId::from_str(&src_str) else {
-                                    return false;
-                                };
-                                toolbar_layout
-                                    .borrow_mut()
-                                    .move_item(src_item, tb_id, Some(item));
-                                toolbar_layout.borrow().save();
-                                schedule_rebuild();
-                                true
-                            });
+                                let btn = Button::from_icon_name(icon_name);
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some("Vollbild umschalten (F11)"));
+                                let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
+                                btn.connect_clicked(move |_| {
+                                    if !editing {
+                                        toggle_fullscreen();
+                                    }
+                                });
+                                *current_fullscreen_btn.borrow_mut() = Some(btn.clone());
+                                btn.upcast()
+                            }
+                            ToolItemId::Debug => {
+                                let btn = ToggleButton::new();
+                                btn.set_icon_name("utilities-system-monitor-symbolic");
+                                btn.add_css_class("tool-cell");
+                                btn.set_tooltip_text(Some(
+                                    "Debug-Ansicht & LOD-Parameter ein-/ausblenden",
+                                ));
+                                btn.set_active(debug_panel.is_visible());
+                                let debug_panel = debug_panel.clone();
+                                btn.connect_toggled(move |b| {
+                                    if !editing {
+                                        debug_panel.set_visible(b.is_active());
+                                    }
+                                });
+                                btn.upcast()
+                            }
+                        };
+
+                        if editing {
+                            let drag_source = gtk4::DragSource::new();
+                            drag_source.set_actions(gdk::DragAction::MOVE);
+                            drag_source.set_content(Some(&gdk::ContentProvider::for_value(
+                                &item.as_str().to_value(),
+                            )));
+                            drag_source.set_propagation_phase(gtk4::PropagationPhase::Capture);
+                            {
+                                let w_for_icon = item_widget.clone();
+                                drag_source.connect_drag_begin(move |source, _drag| {
+                                    let paintable = gtk4::WidgetPaintable::new(Some(&w_for_icon));
+                                    source.set_icon(Some(&paintable), 0, 0);
+                                });
+                            }
+                            item_widget.add_controller(drag_source);
+
+                            let item_drop =
+                                gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+                            {
+                                let toolbar_layout = Rc::clone(&toolbar_layout);
+                                let schedule_rebuild = Rc::clone(&schedule_rebuild);
+                                let tb_id = tb.id;
+                                item_drop.connect_drop(move |_target, value, _x, _y| {
+                                    let Ok(src_str) = value.get::<String>() else {
+                                        return false;
+                                    };
+                                    let Some(src_item) = ToolItemId::from_str(&src_str) else {
+                                        return false;
+                                    };
+                                    toolbar_layout.borrow_mut().move_item(
+                                        src_item,
+                                        tb_id,
+                                        r_idx,
+                                        Some(item),
+                                    );
+                                    toolbar_layout.borrow().save();
+                                    schedule_rebuild();
+                                    true
+                                });
+                            }
+                            item_widget.add_controller(item_drop);
                         }
-                        item_widget.add_controller(item_drop);
+
+                        row_box.append(&item_widget);
                     }
 
-                    floating_bar.append(&item_widget);
+                    if editing {
+                        let row_drop =
+                            gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+                        let toolbar_layout = Rc::clone(&toolbar_layout);
+                        let schedule_rebuild = Rc::clone(&schedule_rebuild);
+                        let tb_id = tb.id;
+                        row_drop.connect_drop(move |_target, value, _x, _y| {
+                            let Ok(src_str) = value.get::<String>() else {
+                                return false;
+                            };
+                            let Some(src_item) = ToolItemId::from_str(&src_str) else {
+                                return false;
+                            };
+                            toolbar_layout
+                                .borrow_mut()
+                                .move_item(src_item, tb_id, r_idx, None);
+                            toolbar_layout.borrow().save();
+                            schedule_rebuild();
+                            true
+                        });
+                        row_box.add_controller(row_drop);
+                    }
+
+                    rows_box.append(&row_box);
                 }
+
+                floating_bar.append(&rows_box);
 
                 if editing {
                     let bar_drop =
@@ -2175,6 +2339,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let tb_id = tb.id;
+                    let fallback_row = tb.rows.len().saturating_sub(1);
                     bar_drop.connect_drop(move |_target, value, _x, _y| {
                         let Ok(src_str) = value.get::<String>() else {
                             return false;
@@ -2182,7 +2347,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         let Some(src_item) = ToolItemId::from_str(&src_str) else {
                             return false;
                         };
-                        toolbar_layout.borrow_mut().move_item(src_item, tb_id, None);
+                        toolbar_layout
+                            .borrow_mut()
+                            .move_item(src_item, tb_id, fallback_row, None);
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
                         true
@@ -2190,27 +2357,28 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     floating_bar.add_controller(bar_drop);
                 }
 
-                canvas_overlay.add_overlay(&floating_bar);
-                active_toolbar_widgets
+                let bar_widget: gtk4::Widget = floating_bar.upcast();
+                canvas_overlay.add_overlay(&bar_widget);
+                active_toolbar_entries
                     .borrow_mut()
-                    .push(floating_bar.upcast());
+                    .push((tb.id, bar_widget.clone()));
+                active_toolbar_widgets.borrow_mut().push(bar_widget);
             }
 
             if editing {
-                let banner = gtk4::Box::new(Orientation::Horizontal, 8);
+                let banner = gtk4::Box::new(Orientation::Horizontal, 4);
                 banner.add_css_class("floating-toolbar");
                 banner.add_css_class("floating-toolbar-editing");
                 banner.set_halign(gtk4::Align::Center);
                 banner.set_valign(gtk4::Align::Start);
-                banner.set_margin_top(14);
+                banner.set_margin_top(12);
 
-                let hint_label = Label::new(Some(
-                    "Toolbar-Edit-Modus: Elemente ziehen zum Umsortieren/Tauschen",
-                ));
-                banner.append(&hint_label);
-
-                let new_tb_drop_btn = Button::with_label("+ Hierher ziehen für neue Toolbar");
+                let new_tb_drop_btn = Button::from_icon_name("list-add-symbolic");
+                new_tb_drop_btn.add_css_class("tool-cell");
                 new_tb_drop_btn.add_css_class("edit-drop-zone");
+                new_tb_drop_btn.set_tooltip_text(Some(
+                    "Element hierher ziehen, um eine neue Toolbar abzutrennen",
+                ));
                 {
                     let split_drop =
                         gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
@@ -2234,8 +2402,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
                 banner.append(&new_tb_drop_btn);
 
-                let reset_layout_btn = Button::with_label("Reset Layout");
-                reset_layout_btn.add_css_class("tool-btn");
+                let reset_layout_btn = Button::from_icon_name("edit-undo-symbolic");
+                reset_layout_btn.add_css_class("tool-cell");
+                reset_layout_btn.set_tooltip_text(Some("Standard-Toolbar-Layout wiederherstellen"));
                 {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
@@ -2247,8 +2416,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
                 banner.append(&reset_layout_btn);
 
-                let done_btn = Button::with_label("Fertig");
-                done_btn.add_css_class("tool-btn");
+                let done_btn = Button::from_icon_name("object-select-symbolic");
+                done_btn.add_css_class("tool-cell");
+                done_btn.set_tooltip_text(Some("Toolbar-Edit-Modus beenden (Esc)"));
                 {
                     let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
@@ -3137,6 +3307,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let current_color_btns = Rc::clone(&current_color_btns);
         let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
         let schedule_rebuild = Rc::clone(&schedule_rebuild);
+        let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
         let canvas_state = Rc::clone(&canvas_state);
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
@@ -3182,6 +3353,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     return glib::Propagation::Stop;
                 }
                 return glib::Propagation::Proceed;
+            }
+
+            if keyval == gdk::Key::F11 {
+                toggle_fullscreen();
+                return glib::Propagation::Stop;
             }
 
             if keyval == gdk::Key::space {
@@ -3256,7 +3432,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 gdk::Key::_7 => Some(6),
                 _ => None,
             } {
-                if let Some(btn) = current_color_btns.borrow().get(idx) {
+                if let Some(Some(btn)) = current_color_btns.borrow().get(idx) {
                     btn.set_active(true);
                 } else if let Some(&(color, _, _)) = PALETTE_DEFS.get(idx) {
                     active_color.set(color);
