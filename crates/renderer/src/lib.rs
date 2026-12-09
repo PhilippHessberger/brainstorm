@@ -54,11 +54,75 @@ pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BB
     let step = if pt_count <= 64 {
         1
     } else {
-        ((pt_count as f64) / (screen_extent * 0.5).max(32.0)).floor() as usize
+        ((pt_count as f64) / (screen_extent * 2.0).max(96.0)).floor() as usize
     };
     let step = step.max(1);
 
     StrokeLod::Full { step }
+}
+
+/// Clips a 2D line segment `(x0, y0) -> (x1, y1)` against the axis-aligned rectangle
+/// `[min_x, max_x] x [min_y, max_y]` using the Liang-Barsky algorithm.
+/// Returns `Some(((cx0, cy0), (cx1, cy1)))` if any part of the segment intersects the rectangle,
+/// or `None` if the segment lies completely outside.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_segment_to_rect(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+
+    let p = [-dx, dx, -dy, dy];
+    let q = [x0 - min_x, max_x - x0, y0 - min_y, max_y - y0];
+
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    for i in 0..4 {
+        if p[i] == 0.0 {
+            // Line is parallel to the edge
+            if q[i] < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q[i] / p[i];
+            if p[i] < 0.0 {
+                // Entering
+                if t > t1 {
+                    return None;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                // Leaving
+                if t < t0 {
+                    return None;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+
+    if t0 > t1 {
+        return None;
+    }
+
+    let cx0 = x0 + t0 * dx;
+    let cy0 = y0 + t0 * dy;
+    let cx1 = x0 + t1 * dx;
+    let cy1 = y0 + t1 * dy;
+
+    Some(((cx0, cy0), (cx1, cy1)))
 }
 
 pub fn adaptive_grid_spacing(zoom: f64, target_min_px: f64) -> f64 {
@@ -192,5 +256,61 @@ mod tests {
         // zoom = 1e5 -> min_spacing = 24 / 1e5 = 0.00024 -> 10^-3 = 0.001
         let s3 = adaptive_grid_spacing(1e-5, 24.0);
         assert!(s3 * 1e-5 >= 24.0 && s3 * 1e-5 < 240.0);
+    }
+
+    #[test]
+    fn test_clip_segment_to_rect() {
+        let min_x = 0.0;
+        let min_y = 0.0;
+        let max_x = 1000.0;
+        let max_y = 800.0;
+
+        // 1. Completely inside
+        let inside = clip_segment_to_rect(100.0, 100.0, 200.0, 200.0, min_x, min_y, max_x, max_y);
+        assert!(inside.is_some());
+        let ((cx0, cy0), (cx1, cy1)) = inside.unwrap();
+        assert!((cx0 - 100.0).abs() < 1e-6);
+        assert!((cy0 - 100.0).abs() < 1e-6);
+        assert!((cx1 - 200.0).abs() < 1e-6);
+        assert!((cy1 - 200.0).abs() < 1e-6);
+
+        // 2. Completely outside
+        let outside =
+            clip_segment_to_rect(-500.0, -500.0, -100.0, -100.0, min_x, min_y, max_x, max_y);
+        assert!(outside.is_none());
+
+        // 3. Huge segment (-1e7, -1e7) -> (1e7, 1e7) through [0, 1000] x [0, 800]
+        // Note: slope is 1.0, entering at (0, 0), leaving at (800, 800) because max_y is 800.
+        let huge = clip_segment_to_rect(-1e7, -1e7, 1e7, 1e7, min_x, min_y, max_x, max_y);
+        assert!(huge.is_some());
+        let ((hcx0, hcy0), (hcx1, hcy1)) = huge.unwrap();
+        assert!((hcx0 - 0.0).abs() < 1e-3);
+        assert!((hcy0 - 0.0).abs() < 1e-3);
+        assert!((hcx1 - 800.0).abs() < 1e-3);
+        assert!((hcy1 - 800.0).abs() < 1e-3);
+
+        // 4. Horizontal and vertical segments
+        let h_seg = clip_segment_to_rect(-100.0, 400.0, 1200.0, 400.0, min_x, min_y, max_x, max_y);
+        assert!(h_seg.is_some());
+        let ((hcx0, hcy0), (hcx1, hcy1)) = h_seg.unwrap();
+        assert!((hcx0 - 0.0).abs() < 1e-6);
+        assert!((hcy0 - 400.0).abs() < 1e-6);
+        assert!((hcx1 - 1000.0).abs() < 1e-6);
+        assert!((hcy1 - 400.0).abs() < 1e-6);
+
+        let v_seg = clip_segment_to_rect(500.0, -100.0, 500.0, 900.0, min_x, min_y, max_x, max_y);
+        assert!(v_seg.is_some());
+        let ((vcx0, vcy0), (vcx1, vcy1)) = v_seg.unwrap();
+        assert!((vcx0 - 500.0).abs() < 1e-6);
+        assert!((vcy0 - 0.0).abs() < 1e-6);
+        assert!((vcx1 - 500.0).abs() < 1e-6);
+        assert!((vcy1 - 800.0).abs() < 1e-6);
+
+        // 5. Degenerate point inside vs outside
+        let deg_in = clip_segment_to_rect(100.0, 100.0, 100.0, 100.0, min_x, min_y, max_x, max_y);
+        assert!(deg_in.is_some());
+
+        let deg_out = clip_segment_to_rect(-10.0, -10.0, -10.0, -10.0, min_x, min_y, max_x, max_y);
+        assert!(deg_out.is_none());
     }
 }

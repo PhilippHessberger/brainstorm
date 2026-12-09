@@ -1,6 +1,7 @@
 use brainstorm_core::{CanvasState, WorldPoint};
 use brainstorm_renderer::{
-    adaptive_grid_spacing, classify_stroke_lod, world_to_camera_relative, StrokeLod,
+    adaptive_grid_spacing, classify_stroke_lod, clip_segment_to_rect, world_to_camera_relative,
+    StrokeLod,
 };
 use gtk4::gdk;
 use gtk4::prelude::*;
@@ -155,7 +156,8 @@ fn build_ui(app: &Application) {
                 }
             }
 
-            // Helper to draw a stroke with LOD step (zero heap allocations per frame)
+            // Helper to draw a stroke with LOD step + per-segment viewport clipping (prevents Cairo overflow at extreme zoom)
+            let max_line_width = vw.max(vh) * 2.0;
             let draw_stroke_lod_impl = |cr: &gtk4::cairo::Context,
                                         stroke: &brainstorm_core::Stroke,
                                         step: usize| {
@@ -170,40 +172,66 @@ fn build_ui(app: &Application) {
 
                 let step = step.max(1);
                 let first = stroke.points[0];
-                let rel_first = world_to_camera_relative(first.pos, &state.camera);
-                let sx = rel_first.x as f64 + vw * 0.5;
-                let sy = rel_first.y as f64 + vh * 0.5;
+                let (mut prev_sx, mut prev_sy) = state.camera.world_to_screen(first.pos, vw, vh);
 
                 if len == 1 {
                     let line_width = (stroke.base_width
                         * state.camera.zoom
                         * (0.2 + 1.3 * first.pressure as f64))
-                        .max(0.5);
-                    cr.set_line_width(line_width);
-                    cr.arc(sx, sy, line_width * 0.5, 0.0, std::f64::consts::PI * 2.0);
-                    let _ = cr.fill();
+                        .clamp(0.5, max_line_width);
+                    let pad = line_width * 0.6 + 4.0;
+                    if prev_sx >= -pad
+                        && prev_sx <= vw + pad
+                        && prev_sy >= -pad
+                        && prev_sy <= vh + pad
+                    {
+                        cr.set_line_width(line_width);
+                        cr.arc(
+                            prev_sx,
+                            prev_sy,
+                            line_width * 0.5,
+                            0.0,
+                            std::f64::consts::PI * 2.0,
+                        );
+                        let _ = cr.fill();
+                    }
                     return;
                 }
 
-                cr.move_to(sx, sy);
                 let mut prev_pressure = first.pressure;
+                let draw_clipped_segment =
+                    |x0: f64, y0: f64, x1: f64, y1: f64, p0: f32, p1: f32| {
+                        let avg_pressure = (p0 + p1) * 0.5;
+                        let line_width = (stroke.base_width
+                            * state.camera.zoom
+                            * (0.2 + 1.3 * avg_pressure as f64))
+                            .clamp(0.5, max_line_width);
+                        let pad = line_width * 0.6 + 4.0;
+
+                        if let Some(((cx0, cy0), (cx1, cy1))) =
+                            clip_segment_to_rect(x0, y0, x1, y1, -pad, -pad, vw + pad, vh + pad)
+                        {
+                            cr.set_line_width(line_width);
+                            cr.move_to(cx0, cy0);
+                            cr.line_to(cx1, cy1);
+                            let _ = cr.stroke();
+                        }
+                    };
+
                 let mut idx = step;
                 while idx < len {
                     let pt = stroke.points[idx];
-                    let rel = world_to_camera_relative(pt.pos, &state.camera);
-                    let curr_sx = rel.x as f64 + vw * 0.5;
-                    let curr_sy = rel.y as f64 + vh * 0.5;
-
-                    let avg_pressure = (prev_pressure + pt.pressure) * 0.5;
-                    let line_width =
-                        (stroke.base_width * state.camera.zoom * (0.2 + 1.3 * avg_pressure as f64))
-                            .max(0.5);
-                    cr.set_line_width(line_width);
-
-                    cr.line_to(curr_sx, curr_sy);
-                    let _ = cr.stroke();
-
-                    cr.move_to(curr_sx, curr_sy);
+                    let (curr_sx, curr_sy) = state.camera.world_to_screen(pt.pos, vw, vh);
+                    draw_clipped_segment(
+                        prev_sx,
+                        prev_sy,
+                        curr_sx,
+                        curr_sy,
+                        prev_pressure,
+                        pt.pressure,
+                    );
+                    prev_sx = curr_sx;
+                    prev_sy = curr_sy;
                     prev_pressure = pt.pressure;
                     idx += step;
                 }
@@ -212,18 +240,15 @@ fn build_ui(app: &Application) {
                 let last_idx = len - 1;
                 if !last_idx.is_multiple_of(step) {
                     let pt = stroke.points[last_idx];
-                    let rel = world_to_camera_relative(pt.pos, &state.camera);
-                    let curr_sx = rel.x as f64 + vw * 0.5;
-                    let curr_sy = rel.y as f64 + vh * 0.5;
-
-                    let avg_pressure = (prev_pressure + pt.pressure) * 0.5;
-                    let line_width =
-                        (stroke.base_width * state.camera.zoom * (0.2 + 1.3 * avg_pressure as f64))
-                            .max(0.5);
-                    cr.set_line_width(line_width);
-
-                    cr.line_to(curr_sx, curr_sy);
-                    let _ = cr.stroke();
+                    let (curr_sx, curr_sy) = state.camera.world_to_screen(pt.pos, vw, vh);
+                    draw_clipped_segment(
+                        prev_sx,
+                        prev_sy,
+                        curr_sx,
+                        curr_sy,
+                        prev_pressure,
+                        pt.pressure,
+                    );
                 }
             };
 
