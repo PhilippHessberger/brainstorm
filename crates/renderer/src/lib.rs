@@ -45,6 +45,7 @@ pub struct RenderStats {
     pub strokes_culled: usize,
     pub strokes_dot_hint: usize,
     pub strokes_full: usize,
+    pub strokes_queried: usize,
     pub capsule_instances: usize,
     pub poly_triangles: usize,
 }

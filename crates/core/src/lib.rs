@@ -81,8 +81,25 @@ impl StrokePoint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrokeRTreeEntry {
+    pub id: u64,
+    pub slot: usize,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+}
+
+impl rstar::RTreeObject for StrokeRTreeEntry {
+    type Envelope = rstar::AABB<[f64; 2]>;
+
+    fn envelope(&self) -> Self::Envelope {
+        rstar::AABB::from_corners(self.min, self.max)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stroke {
+    pub id: u64,
     pub points: Vec<StrokePoint>,
     pub base_width: f64,
     pub bounds: Option<BBox>,
@@ -91,6 +108,7 @@ pub struct Stroke {
 impl Stroke {
     pub fn new(base_width: f64) -> Self {
         Self {
+            id: 0,
             points: Vec::new(),
             base_width,
             bounds: None,
@@ -204,7 +222,10 @@ impl Camera {
 
 #[derive(Debug, Clone, Default)]
 pub struct CanvasState {
-    pub strokes: Vec<Stroke>,
+    pub strokes: Vec<Option<Stroke>>,
+    pub rtree: rstar::RTree<StrokeRTreeEntry>,
+    pub active_count: usize,
+    pub next_id: u64,
     pub active_stroke: Option<Stroke>,
     pub camera: Camera,
 }
@@ -212,6 +233,54 @@ pub struct CanvasState {
 impl CanvasState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn stroke_count(&self) -> usize {
+        self.active_count
+    }
+
+    pub fn strokes_iter(&self) -> impl Iterator<Item = &Stroke> {
+        self.strokes.iter().flatten()
+    }
+
+    pub fn add_completed_stroke(&mut self, mut stroke: Stroke) -> u64 {
+        if stroke.points.is_empty() {
+            return 0;
+        }
+        let id = if self.next_id == 0 {
+            self.next_id = 1;
+            self.next_id
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        };
+        stroke.id = id;
+
+        let bounds = stroke.bounds.unwrap_or(BBox {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+        });
+        let margin = stroke.base_width * 2.0;
+        let min = [bounds.min_x - margin, bounds.min_y - margin];
+        let max = [bounds.max_x + margin, bounds.max_y + margin];
+
+        // Find empty slot or push
+        let slot = if let Some(idx) = self.strokes.iter().position(|s| s.is_none()) {
+            self.strokes[idx] = Some(stroke);
+            idx
+        } else {
+            let idx = self.strokes.len();
+            self.strokes.push(Some(stroke));
+            idx
+        };
+
+        let entry = StrokeRTreeEntry { id, slot, min, max };
+        self.rtree.insert(entry);
+        self.active_count += 1;
+        id
     }
 
     pub fn begin_stroke(&mut self, base_width: f64, pos: WorldPoint, pressure: f32) {
@@ -228,15 +297,125 @@ impl CanvasState {
 
     pub fn end_stroke(&mut self) {
         if let Some(stroke) = self.active_stroke.take() {
-            if !stroke.points.is_empty() {
-                self.strokes.push(stroke);
+            self.add_completed_stroke(stroke);
+        }
+    }
+
+    pub fn remove_stroke(&mut self, id: u64) -> Option<Stroke> {
+        // Find entry in rtree matching id
+        let entry = self.rtree.iter().find(|e| e.id == id).copied();
+
+        if let Some(entry) = entry {
+            self.rtree.remove(&entry);
+            if entry.slot < self.strokes.len() {
+                let stroke = self.strokes[entry.slot].take();
+                if stroke.is_some() {
+                    self.active_count = self.active_count.saturating_sub(1);
+                }
+                return stroke;
             }
         }
+        None
     }
 
     pub fn clear(&mut self) {
         self.strokes.clear();
+        self.rtree = rstar::RTree::new();
+        self.active_count = 0;
+        self.next_id = 0;
         self.active_stroke = None;
+    }
+
+    pub fn query_viewport(&self, viewport: BBox) -> impl Iterator<Item = &Stroke> {
+        let env = rstar::AABB::from_corners(
+            [viewport.min_x, viewport.min_y],
+            [viewport.max_x, viewport.max_y],
+        );
+        self.rtree
+            .locate_in_envelope_intersecting(&env)
+            .filter_map(move |entry| self.strokes.get(entry.slot).and_then(|s| s.as_ref()))
+    }
+
+    pub fn generate_stress_test_strokes(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+
+        // Simple xorshift64 PRNG
+        let mut rng_state: u64 = 0x853c49e6748fea9b;
+        let mut next_u64 = || {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
+        let mut next_f64 = || (next_u64() as f64) / (u64::MAX as f64);
+
+        let scales = [1.0, 0.1, 0.01, 0.001, 0.0001];
+        let mut new_strokes = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let scale = scales[i % scales.len()];
+            let cx = (next_f64() - 0.5) * 4000.0 * scale;
+            let cy = (next_f64() - 0.5) * 4000.0 * scale;
+            let base_width = (2.0 + next_f64() * 8.0) * scale.max(0.0001);
+
+            let mut stroke = Stroke::new(base_width);
+
+            for pt_idx in 0..16 {
+                let angle = (pt_idx as f64) * 0.3 + next_f64() * 0.1;
+                let radius = (5.0 + (pt_idx as f64) * 2.0) * scale;
+                let x = cx + radius * angle.cos();
+                let y = cy + radius * angle.sin();
+                let pressure = (0.3 + next_f64() * 0.6) as f32;
+                stroke.push_point(WorldPoint::new(x, y), pressure);
+            }
+
+            let id = if self.next_id == 0 {
+                self.next_id = 1;
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            };
+            stroke.id = id;
+            new_strokes.push(stroke);
+        }
+
+        // Insert into strokes slot vector & prepare entries
+        let start_slot = self.strokes.len();
+        // Ensure capacity
+        self.strokes.reserve(count);
+
+        for (idx, stroke) in new_strokes.into_iter().enumerate() {
+            let slot = start_slot + idx;
+            let bounds = stroke.bounds.unwrap_or(BBox {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 0.0,
+            });
+            let margin = stroke.base_width * 2.0;
+            let min = [bounds.min_x - margin, bounds.min_y - margin];
+            let max = [bounds.max_x + margin, bounds.max_y + margin];
+            let id = stroke.id;
+
+            self.strokes.push(Some(stroke));
+            entries.push(StrokeRTreeEntry { id, slot, min, max });
+            self.active_count += 1;
+        }
+
+        if self.rtree.size() == 0 && count >= 1000 {
+            self.rtree = rstar::RTree::bulk_load(entries);
+        } else {
+            for entry in entries {
+                self.rtree.insert(entry);
+            }
+        }
     }
 }
 
@@ -400,5 +579,82 @@ mod tests {
         // Bottom-right screen (800,600) -> world: 100 + (800 - 400)/2 = 100 + 200 = 300
         assert_eq!(bounds.min_x, -100.0);
         assert_eq!(bounds.max_x, 300.0);
+    }
+
+    #[test]
+    fn test_rtree_viewport_query() {
+        let mut state = CanvasState::new();
+        // Add 2 strokes in viewport near origin
+        state.begin_stroke(1.0, WorldPoint::new(0.0, 0.0), 0.5);
+        state.append_point(WorldPoint::new(10.0, 10.0), 0.5);
+        state.end_stroke();
+
+        state.begin_stroke(1.0, WorldPoint::new(5.0, 5.0), 0.5);
+        state.append_point(WorldPoint::new(15.0, 15.0), 0.5);
+        state.end_stroke();
+
+        // Add 500 strokes far outside viewport
+        for i in 0..500 {
+            let offset = 10000.0 + (i as f64) * 10.0;
+            state.begin_stroke(1.0, WorldPoint::new(offset, offset), 0.5);
+            state.append_point(WorldPoint::new(offset + 5.0, offset + 5.0), 0.5);
+            state.end_stroke();
+        }
+
+        assert_eq!(state.stroke_count(), 502);
+
+        let viewport = BBox {
+            min_x: -50.0,
+            min_y: -50.0,
+            max_x: 50.0,
+            max_y: 50.0,
+        };
+
+        let found: Vec<&Stroke> = state.query_viewport(viewport).collect();
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn test_remove_stroke() {
+        let mut state = CanvasState::new();
+        state.begin_stroke(1.0, WorldPoint::new(0.0, 0.0), 0.5);
+        state.append_point(WorldPoint::new(10.0, 10.0), 0.5);
+        state.end_stroke();
+
+        assert_eq!(state.stroke_count(), 1);
+        let stroke = state.strokes_iter().next().unwrap();
+        let id = stroke.id;
+
+        let viewport = BBox {
+            min_x: -50.0,
+            min_y: -50.0,
+            max_x: 50.0,
+            max_y: 50.0,
+        };
+        assert_eq!(state.query_viewport(viewport).count(), 1);
+
+        let removed = state.remove_stroke(id);
+        assert!(removed.is_some());
+        assert_eq!(state.stroke_count(), 0);
+        assert_eq!(state.query_viewport(viewport).count(), 0);
+    }
+
+    #[test]
+    fn test_stress_test_generator() {
+        let mut state = CanvasState::new();
+        state.generate_stress_test_strokes(10_000);
+        assert_eq!(state.stroke_count(), 10_000);
+
+        let viewport = BBox {
+            min_x: -10.0,
+            min_y: -10.0,
+            max_x: 10.0,
+            max_y: 10.0,
+        };
+        let query_count = state.query_viewport(viewport).count();
+        assert!(
+            query_count < 10_000,
+            "Query should return subset, got {query_count}"
+        );
     }
 }

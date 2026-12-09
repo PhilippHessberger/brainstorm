@@ -389,14 +389,13 @@ impl GpuRenderer {
             self.instances.clear();
             self.poly_verts.clear();
 
+            stats.strokes_total = state.stroke_count();
             let viewport_world = camera.visible_world_bounds(logical_w, logical_h);
 
             let mut process_stroke = |stroke: &Stroke, min_seg_px_override: Option<f64>| {
                 if stroke.points.is_empty() {
                     return;
                 }
-
-                stats.strokes_total += 1;
 
                 let lod_res = if let Some((ref_cam_inner, ref_viewport)) = lod_reference {
                     classify_stroke_lod_with_config(stroke, ref_cam_inner, &ref_viewport, config)
@@ -663,13 +662,18 @@ impl GpuRenderer {
                 }
             };
 
-            for stroke in &state.strokes {
+            for stroke in state.query_viewport(viewport_world) {
+                stats.strokes_queried += 1;
                 process_stroke(stroke, None);
             }
 
             if let Some(active) = &state.active_stroke {
                 process_stroke(active, Some(0.0));
             }
+
+            stats.strokes_culled = stats
+                .strokes_total
+                .saturating_sub(stats.strokes_full + stats.strokes_dot_hint);
 
             // Viewport Highlight Rahmen (`highlight_viewport: Option<BBox>`)
             if let Some(hv) = highlight_viewport {

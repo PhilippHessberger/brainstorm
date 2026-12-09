@@ -466,6 +466,19 @@ fn build_ui(app: &Application) {
     );
     debug_panel.append(&legend_label);
 
+    // Stresstest-Buttons row
+    let stress_row = gtk4::Box::new(Orientation::Horizontal, 8);
+    let btn_10k = Button::with_label("+10k Strokes");
+    let btn_50k = Button::with_label("+50k Strokes");
+    let stress_tooltip = "Erzeugt 10.000 / 50.000 Multi-Scale-Teststriche über 5 Zoom-Ebenen für den Performance-Test.";
+    btn_10k.set_tooltip_text(Some(stress_tooltip));
+    btn_50k.set_tooltip_text(Some(stress_tooltip));
+    btn_10k.set_hexpand(true);
+    btn_50k.set_hexpand(true);
+    stress_row.append(&btn_10k);
+    stress_row.append(&btn_50k);
+    debug_panel.append(&stress_row);
+
     let reset_defaults_btn = Button::with_label("Reset Defaults");
     debug_panel.append(&reset_defaults_btn);
 
@@ -527,6 +540,49 @@ fn build_ui(app: &Application) {
         });
     }
 
+    // Stress test buttons connect handlers
+    {
+        let canvas_state = Rc::clone(&canvas_state);
+        let queue_both = Rc::clone(&queue_both);
+        let status_label = status_label.clone();
+        btn_10k.connect_clicked(move |_| {
+            canvas_state
+                .borrow_mut()
+                .generate_stress_test_strokes(10_000);
+            let state = canvas_state.borrow();
+            let zoom = state.camera.zoom;
+            let strokes_count = state.strokes.len();
+            drop(state);
+            queue_both();
+            status_label.set_text(&format!(
+                "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                format_zoom(zoom),
+                strokes_count
+            ));
+        });
+    }
+
+    {
+        let canvas_state = Rc::clone(&canvas_state);
+        let queue_both = Rc::clone(&queue_both);
+        let status_label = status_label.clone();
+        btn_50k.connect_clicked(move |_| {
+            canvas_state
+                .borrow_mut()
+                .generate_stress_test_strokes(50_000);
+            let state = canvas_state.borrow();
+            let zoom = state.camera.zoom;
+            let strokes_count = state.strokes.len();
+            drop(state);
+            queue_both();
+            status_label.set_text(&format!(
+                "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                format_zoom(zoom),
+                strokes_count
+            ));
+        });
+    }
+
     // Reset Defaults button callback
     {
         let render_config = Rc::clone(&render_config);
@@ -573,6 +629,7 @@ fn build_ui(app: &Application) {
         let stats_label = stats_label.clone();
         let debug_panel = debug_panel.clone();
         let last_stats_text = Rc::new(RefCell::new(String::new()));
+        let ema_render_ms = Rc::new(Cell::new(0.0));
 
         gl_area.connect_render(move |area, _context| {
             let vw = area.width() as f64;
@@ -581,6 +638,7 @@ fn build_ui(app: &Application) {
 
             if vw > 0.0 && vh > 0.0 {
                 if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                    let t0 = std::time::Instant::now();
                     let stats = gpu.renderer.render_with_options(
                         &canvas_state.borrow(),
                         None,
@@ -591,21 +649,25 @@ fn build_ui(app: &Application) {
                         vh,
                         scale,
                     );
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let prev = ema_render_ms.get();
+                    let ema = if prev == 0.0 { ms } else { prev * 0.8 + ms * 0.2 };
+                    ema_render_ms.set(ema);
 
                     if debug_panel.is_visible() {
                         let state = canvas_state.borrow();
                         let cam = &state.camera;
                         let stats_text = format!(
-                            "Camera: zoom={}, center=({:.1}, {:.1})\nStrokes: total={}, full={}, hint={}, culled={}\nGPU: capsules={}, mega_tris={}",
+                            "Render: {:.2} ms | Zoom: {}\nCenter: ({:.1}, {:.1})\nStrokes: total={}, rtree={}, full={}, hint={}\nGPU: capsules={}",
+                            ema,
                             format_zoom(cam.zoom),
                             cam.center.x,
                             cam.center.y,
                             stats.strokes_total,
+                            stats.strokes_queried,
                             stats.strokes_full,
                             stats.strokes_dot_hint,
-                            stats.strokes_culled,
                             stats.capsule_instances,
-                            stats.poly_triangles,
                         );
                         if *last_stats_text.borrow() != stats_text {
                             *last_stats_text.borrow_mut() = stats_text.clone();
