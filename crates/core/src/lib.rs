@@ -345,16 +345,74 @@ pub struct MediaItem {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub rotation: f64,
 }
 
 impl MediaItem {
-    pub fn bounds(&self) -> BBox {
-        BBox {
-            min_x: self.x,
-            min_y: self.y,
-            max_x: self.x + self.width,
-            max_y: self.y + self.height,
+    pub fn center(&self) -> WorldPoint {
+        WorldPoint::new(self.x + self.width * 0.5, self.y + self.height * 0.5)
+    }
+
+    pub fn corners_world(&self) -> [WorldPoint; 4] {
+        if self.rotation == 0.0 {
+            return [
+                WorldPoint::new(self.x, self.y),
+                WorldPoint::new(self.x + self.width, self.y),
+                WorldPoint::new(self.x + self.width, self.y + self.height),
+                WorldPoint::new(self.x, self.y + self.height),
+            ];
         }
+        let center = self.center();
+        let hw = self.width * 0.5;
+        let hh = self.height * 0.5;
+        let (sin_r, cos_r) = self.rotation.sin_cos();
+        let rotate = |lx: f64, ly: f64| {
+            WorldPoint::new(
+                center.x + lx * cos_r - ly * sin_r,
+                center.y + lx * sin_r + ly * cos_r,
+            )
+        };
+        [
+            rotate(-hw, -hh),
+            rotate(hw, -hh),
+            rotate(hw, hh),
+            rotate(-hw, hh),
+        ]
+    }
+
+    pub fn bounds(&self) -> BBox {
+        if self.rotation == 0.0 {
+            return BBox {
+                min_x: self.x,
+                min_y: self.y,
+                max_x: self.x + self.width,
+                max_y: self.y + self.height,
+            };
+        }
+        let corners = self.corners_world();
+        let mut bbox = BBox::from_point(corners[0]);
+        for &corner in &corners[1..] {
+            bbox.expand_point(corner);
+        }
+        bbox
+    }
+
+    pub fn contains_world_point(&self, p: WorldPoint) -> bool {
+        let hw = self.width * 0.5;
+        let hh = self.height * 0.5;
+        if hw < 0.0 || hh < 0.0 {
+            return false;
+        }
+        let center = self.center();
+        let dx = p.x - center.x;
+        let dy = p.y - center.y;
+        let (lx, ly) = if self.rotation == 0.0 {
+            (dx, dy)
+        } else {
+            let (sin_r, cos_r) = self.rotation.sin_cos();
+            (dx * cos_r + dy * sin_r, -dx * sin_r + dy * cos_r)
+        };
+        lx >= -hw && lx <= hw && ly >= -hh && ly <= hh
     }
 }
 
@@ -363,6 +421,11 @@ enum UndoAction {
     AddStroke(Stroke),
     EraseStrokes(Vec<Stroke>),
     AddMediaItems(Vec<MediaItem>),
+    TransformMedia {
+        before: MediaItem,
+        after: MediaItem,
+    },
+    RemoveMediaItem(MediaItem),
     Clear {
         strokes: Vec<Stroke>,
         media_items: Vec<MediaItem>,
@@ -465,6 +528,22 @@ impl CanvasState {
         &self.media_items
     }
 
+    pub fn media_item(&self, id: u64) -> Option<&MediaItem> {
+        self.media_items.iter().find(|m| m.id == id)
+    }
+
+    pub fn media_item_mut(&mut self, id: u64) -> Option<&mut MediaItem> {
+        self.media_items.iter_mut().find(|m| m.id == id)
+    }
+
+    pub fn hit_test_media(&self, world_pt: WorldPoint) -> Option<u64> {
+        self.media_items
+            .iter()
+            .rev()
+            .find(|item| item.contains_world_point(world_pt))
+            .map(|item| item.id)
+    }
+
     pub fn media_assets(&self) -> &[MediaAsset] {
         &self.media_assets
     }
@@ -507,6 +586,7 @@ impl CanvasState {
                 y,
                 width,
                 height,
+                rotation: 0.0,
             });
         }
         self.media_items.extend(created_items.iter().cloned());
@@ -514,6 +594,22 @@ impl CanvasState {
             .push(UndoAction::AddMediaItems(created_items));
         self.redo_stack.clear();
         created_ids
+    }
+
+    pub fn record_media_transform_undo(&mut self, before: MediaItem, after: MediaItem) {
+        self.undo_stack
+            .push(UndoAction::TransformMedia { before, after });
+        self.redo_stack.clear();
+    }
+
+    pub fn remove_media_item_with_undo(&mut self, id: u64) -> bool {
+        let Some(pos) = self.media_items.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let item = self.media_items.remove(pos);
+        self.undo_stack.push(UndoAction::RemoveMediaItem(item));
+        self.redo_stack.clear();
+        true
     }
 
     fn rtree_entry_for_stroke(stroke: &Stroke, slot: usize) -> StrokeRTreeEntry {
@@ -731,6 +827,17 @@ impl CanvasState {
                 self.remove_media_items(&items);
                 self.redo_stack.push(UndoAction::AddMediaItems(items));
             }
+            UndoAction::TransformMedia { before, after } => {
+                if let Some(item) = self.media_item_mut(after.id) {
+                    *item = before.clone();
+                }
+                self.redo_stack
+                    .push(UndoAction::TransformMedia { before, after });
+            }
+            UndoAction::RemoveMediaItem(item) => {
+                self.restore_media_items(std::slice::from_ref(&item));
+                self.redo_stack.push(UndoAction::RemoveMediaItem(item));
+            }
             UndoAction::Clear {
                 strokes,
                 media_items,
@@ -766,6 +873,17 @@ impl CanvasState {
             UndoAction::AddMediaItems(items) => {
                 self.restore_media_items(&items);
                 self.undo_stack.push(UndoAction::AddMediaItems(items));
+            }
+            UndoAction::TransformMedia { before, after } => {
+                if let Some(item) = self.media_item_mut(before.id) {
+                    *item = after.clone();
+                }
+                self.undo_stack
+                    .push(UndoAction::TransformMedia { before, after });
+            }
+            UndoAction::RemoveMediaItem(item) => {
+                self.remove_media_items(std::slice::from_ref(&item));
+                self.undo_stack.push(UndoAction::RemoveMediaItem(item));
             }
             UndoAction::Clear {
                 strokes,
@@ -1306,5 +1424,112 @@ mod tests {
         assert_eq!(state.media_items().len(), 3);
         assert!(state.redo());
         assert!(state.media_items().is_empty());
+    }
+
+    #[test]
+    fn test_media_item_rotation_bounds_and_contains_world_point() {
+        let item = MediaItem {
+            id: 1,
+            asset_id: 1,
+            kind: MediaKind::Image,
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+            rotation: std::f64::consts::FRAC_PI_2, // 90 deg around center (100, 50)
+        };
+
+        assert_eq!(item.center(), WorldPoint::new(100.0, 50.0));
+
+        // After 90 deg rotation around (100, 50), a 200x100 rect becomes 100x200:
+        // x in [50, 150], y in [-50, 150]
+        let bounds = item.bounds();
+        assert!((bounds.min_x - 50.0).abs() < 1e-9);
+        assert!((bounds.max_x - 150.0).abs() < 1e-9);
+        assert!((bounds.min_y - (-50.0)).abs() < 1e-9);
+        assert!((bounds.max_y - 150.0).abs() < 1e-9);
+
+        let corners = item.corners_world();
+        // TL (-100, -50) rotated +90 deg -> (+50, -100) + (100, 50) = (150, -50)
+        assert!((corners[0].x - 150.0).abs() < 1e-9);
+        assert!((corners[0].y - (-50.0)).abs() < 1e-9);
+
+        // Center is inside
+        assert!(item.contains_world_point(WorldPoint::new(100.0, 50.0)));
+        // Points along the rotated vertical axis (now height=200) are inside
+        assert!(item.contains_world_point(WorldPoint::new(100.0, -40.0)));
+        assert!(item.contains_world_point(WorldPoint::new(100.0, 140.0)));
+        // Points that were inside the unrotated 200x100 rect (e.g. (10, 50)) are now outside
+        assert!(!item.contains_world_point(WorldPoint::new(10.0, 50.0)));
+        assert!(!item.contains_world_point(WorldPoint::new(190.0, 50.0)));
+
+        // Test 45 deg rotation: corner outside axis-aligned square of rotated rect must be rejected
+        let item45 = MediaItem {
+            id: 2,
+            asset_id: 1,
+            kind: MediaKind::Image,
+            x: -50.0,
+            y: -50.0,
+            width: 100.0,
+            height: 100.0,
+            rotation: std::f64::consts::FRAC_PI_4,
+        };
+        let b45 = item45.bounds();
+        let half_diag = 50.0 * std::f64::consts::SQRT_2;
+        assert!((b45.max_x - half_diag).abs() < 1e-9);
+        assert!((b45.min_x + half_diag).abs() < 1e-9);
+        // (65, 65) is inside b45 (half_diag ~ 70.71), but outside rotated 100x100 diamond (|x|+|y| <= 70.71)
+        assert!(!item45.contains_world_point(WorldPoint::new(65.0, 65.0)));
+        assert!(item45.contains_world_point(WorldPoint::new(60.0, 0.0)));
+    }
+
+    #[test]
+    fn test_media_hit_test_transform_and_remove_undo_redo() {
+        let mut state = CanvasState::new();
+        let asset_id = state.add_media_asset("image/png".to_string(), vec![1, 2, 3]);
+        let ids = state.add_media_items_with_undo(vec![
+            (asset_id, MediaKind::Image, 0.0, 0.0, 100.0, 100.0),
+            (asset_id, MediaKind::Image, 50.0, 50.0, 100.0, 100.0),
+        ]);
+        assert_eq!(ids, vec![1, 2]);
+
+        // Overlapping point (75, 75) hits topmost item (id=2)
+        assert_eq!(state.hit_test_media(WorldPoint::new(75.0, 75.0)), Some(2));
+        // Point only in first item hits id=1
+        assert_eq!(state.hit_test_media(WorldPoint::new(10.0, 10.0)), Some(1));
+        assert_eq!(state.hit_test_media(WorldPoint::new(-10.0, -10.0)), None);
+
+        // Transform item 1 and record undo
+        let before = state.media_item(1).unwrap().clone();
+        {
+            let m = state.media_item_mut(1).unwrap();
+            m.x = 300.0;
+            m.y = 400.0;
+            m.width = 200.0;
+            m.height = 150.0;
+            m.rotation = 0.5;
+        }
+        let after = state.media_item(1).unwrap().clone();
+        state.record_media_transform_undo(before.clone(), after.clone());
+
+        assert_eq!(state.media_item(1).unwrap(), &after);
+        assert!(state.undo());
+        assert_eq!(state.media_item(1).unwrap(), &before);
+        assert!(state.redo());
+        assert_eq!(state.media_item(1).unwrap(), &after);
+
+        // Remove item 2 with undo/redo
+        assert!(!state.remove_media_item_with_undo(999));
+        assert!(state.remove_media_item_with_undo(2));
+        assert!(state.media_item(2).is_none());
+        assert_eq!(state.media_items().len(), 1);
+
+        assert!(state.undo());
+        assert!(state.media_item(2).is_some());
+        assert_eq!(state.media_items().len(), 2);
+
+        assert!(state.redo());
+        assert!(state.media_item(2).is_none());
+        assert_eq!(state.media_items().len(), 1);
     }
 }

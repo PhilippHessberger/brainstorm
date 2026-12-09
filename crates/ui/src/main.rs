@@ -1,6 +1,6 @@
-use brainstorm_core::{Camera, CanvasState, MediaKind, StrokeColor};
+use brainstorm_core::{Camera, CanvasState, MediaItem, MediaKind, StrokeColor, WorldPoint};
 use brainstorm_renderer::gpu::GpuRenderer;
-use brainstorm_renderer::media::{decode_image_bytes, inspect_pdf};
+use brainstorm_renderer::media::{decode_image_bytes, inspect_pdf, PdfRenderWorker};
 use brainstorm_renderer::RenderConfig;
 use gtk4::prelude::*;
 use gtk4::{
@@ -22,6 +22,34 @@ const ERASER_SCREEN_RADIUS: f64 = 14.0;
 enum ActiveTool {
     Pen,
     Eraser,
+    Select,
+}
+
+#[derive(Clone)]
+enum TransformMode {
+    Move {
+        start_world: WorldPoint,
+        orig_x: f64,
+        orig_y: f64,
+    },
+    Scale {
+        orig_center: WorldPoint,
+        orig_dist: f64,
+        orig_w: f64,
+        orig_h: f64,
+    },
+    Rotate {
+        orig_center: WorldPoint,
+        start_angle: f64,
+        orig_rotation: f64,
+    },
+}
+
+#[derive(Clone)]
+struct TransformDragState {
+    item_id: u64,
+    before: MediaItem,
+    mode: TransformMode,
 }
 
 fn install_swatch_css() {
@@ -270,6 +298,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let active_color = Rc::new(Cell::new(StrokeColor::BLACK));
     let pen_screen_width = Rc::new(Cell::new(4.0));
     let space_held = Rc::new(Cell::new(false));
+    let shift_held = Rc::new(Cell::new(false));
+    let selected_media_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+    let transform_drag: Rc<RefCell<Option<TransformDragState>>> = Rc::new(RefCell::new(None));
+    let pdf_worker = Rc::new(PdfRenderWorker::new());
     let last_cursor = Rc::new(Cell::new((550.0, 375.0)));
     let last_pan_offset = Rc::new(Cell::new((0.0, 0.0)));
     let last_zoom_scale = Rc::new(Cell::new(1.0));
@@ -292,7 +324,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let header_bar = HeaderBar::new();
     window.set_titlebar(Some(&header_bar));
 
-    // HeaderBar left: Pen/Eraser, 6-color palette, S/M/L widths, Undo/Redo
+    // HeaderBar left: Pen/Eraser/Select, 6-color palette, S/M/L widths, Undo/Redo
     let tool_box = gtk4::Box::new(Orientation::Horizontal, 4);
     let pen_btn = ToggleButton::with_label("Pen");
     pen_btn.set_active(true);
@@ -300,26 +332,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let eraser_btn = ToggleButton::with_label("Eraser");
     eraser_btn.set_group(Some(&pen_btn));
     eraser_btn.set_tooltip_text(Some("Radierer (E)"));
+    let select_btn = ToggleButton::with_label("Select");
+    select_btn.set_group(Some(&pen_btn));
+    select_btn.set_tooltip_text(Some("Auswählen / Verschieben / Skalieren / Drehen (V)"));
     tool_box.append(&pen_btn);
     tool_box.append(&eraser_btn);
+    tool_box.append(&select_btn);
     header_bar.pack_start(&tool_box);
-
-    {
-        let active_tool = Rc::clone(&active_tool);
-        pen_btn.connect_toggled(move |btn| {
-            if btn.is_active() {
-                active_tool.set(ActiveTool::Pen);
-            }
-        });
-    }
-    {
-        let active_tool = Rc::clone(&active_tool);
-        eraser_btn.connect_toggled(move |btn| {
-            if btn.is_active() {
-                active_tool.set(ActiveTool::Eraser);
-            }
-        });
-    }
 
     let sep1 = Separator::new(Orientation::Vertical);
     header_bar.pack_start(&sep1);
@@ -475,6 +494,47 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         }
     });
 
+    {
+        let active_tool = Rc::clone(&active_tool);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let queue_both = Rc::clone(&queue_both);
+        pen_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_tool.set(ActiveTool::Pen);
+                if selected_media_id.get().is_some() {
+                    selected_media_id.set(None);
+                    *transform_drag.borrow_mut() = None;
+                    queue_both();
+                }
+            }
+        });
+    }
+    {
+        let active_tool = Rc::clone(&active_tool);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let queue_both = Rc::clone(&queue_both);
+        eraser_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_tool.set(ActiveTool::Eraser);
+                if selected_media_id.get().is_some() {
+                    selected_media_id.set(None);
+                    *transform_drag.borrow_mut() = None;
+                    queue_both();
+                }
+            }
+        });
+    }
+    {
+        let active_tool = Rc::clone(&active_tool);
+        select_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_tool.set(ActiveTool::Select);
+            }
+        });
+    }
+
     // Toggle button action
     {
         let debug_panel = debug_panel.clone();
@@ -591,6 +651,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         vw,
                         vh,
                         scale,
+                        None,
+                        None,
                     );
                 }
             }
@@ -940,6 +1002,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let debug_panel = debug_panel.clone();
         let last_stats_text = Rc::new(RefCell::new(String::new()));
         let ema_render_ms = Rc::new(Cell::new(0.0));
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let pdf_worker = Rc::clone(&pdf_worker);
 
         gl_area.connect_render(move |area, _context| {
             let vw = area.width() as f64;
@@ -958,6 +1022,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         vw,
                         vh,
                         scale,
+                        selected_media_id.get(),
+                        Some(pdf_worker.as_ref()),
                     );
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let prev = ema_render_ms.get();
@@ -1099,7 +1165,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    let perform_open = {
+    let load_board_from_path = {
         let canvas_state = Rc::clone(&canvas_state);
         let current_file = Rc::clone(&current_file);
         let window = window.clone();
@@ -1110,22 +1176,70 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let gpu_state = Rc::clone(&gpu_state);
         let overview_gl_area_ref = Rc::clone(&overview_gl_area_ref);
         let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        let pdf_worker = Rc::clone(&pdf_worker);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        Rc::new(
+            move |path: &Path| match brainstorm_core::storage::load_board(path) {
+                Ok(loaded) => {
+                    pdf_worker.clear_in_flight();
+                    selected_media_id.set(None);
+                    *transform_drag.borrow_mut() = None;
+                    let zoom = loaded.camera.zoom;
+                    let stroke_count = loaded.stroke_count();
+                    *canvas_state.borrow_mut() = loaded;
+                    *current_file.borrow_mut() = Some(path.to_path_buf());
+                    if gl_area.is_realized() {
+                        gl_area.make_current();
+                        if gl_area.error().is_none() {
+                            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                                unsafe {
+                                    gpu.renderer.clear_textures();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref o_area) = *overview_gl_area_ref.borrow() {
+                        if o_area.is_realized() {
+                            o_area.make_current();
+                            if o_area.error().is_none() {
+                                if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
+                                    unsafe {
+                                        gpu.renderer.clear_textures();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    update_window_title(&window, Some(path));
+                    sync_history_buttons();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
+                    status_label.set_text(&format!(
+                        "Geladen: {name} | Zoom: {} | Strokes: {stroke_count}",
+                        format_zoom(zoom)
+                    ));
+                    queue_both();
+                }
+                Err(err) => {
+                    status_label.set_text(&format!("Fehler beim Öffnen: {err}"));
+                }
+            },
+        )
+    };
+
+    let perform_open = {
+        let current_file = Rc::clone(&current_file);
+        let window = window.clone();
+        let status_label = status_label.clone();
+        let load_board_from_path = Rc::clone(&load_board_from_path);
         Rc::new(move || {
             let dialog = build_brainstorm_file_dialog("Board öffnen");
             if let Some(ref existing) = *current_file.borrow() {
                 dialog.set_initial_file(Some(&gio::File::for_path(existing)));
             }
 
-            let canvas_state = Rc::clone(&canvas_state);
-            let current_file = Rc::clone(&current_file);
-            let window_cb = window.clone();
-            let queue_both = Rc::clone(&queue_both);
-            let sync_history_buttons = Rc::clone(&sync_history_buttons);
             let status_label = status_label.clone();
-            let gl_area_open = gl_area.clone();
-            let gpu_state_open = Rc::clone(&gpu_state);
-            let overview_gl_area_ref_open = Rc::clone(&overview_gl_area_ref);
-            let overview_gpu_state_open = Rc::clone(&overview_gpu_state);
+            let load_board_from_path = Rc::clone(&load_board_from_path);
             dialog.open(
                 Some(&window),
                 gio::Cancellable::NONE,
@@ -1136,50 +1250,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 .set_text("Fehler beim Öffnen: Ausgewählter Pfad ist nicht lokal");
                             return;
                         };
-                        match brainstorm_core::storage::load_board(&path) {
-                            Ok(loaded) => {
-                                let zoom = loaded.camera.zoom;
-                                let stroke_count = loaded.stroke_count();
-                                *canvas_state.borrow_mut() = loaded;
-                                *current_file.borrow_mut() = Some(path.clone());
-                                if gl_area_open.is_realized() {
-                                    gl_area_open.make_current();
-                                    if gl_area_open.error().is_none() {
-                                        if let Some(gpu) = gpu_state_open.borrow_mut().as_mut() {
-                                            unsafe {
-                                                gpu.renderer.clear_textures();
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(ref o_area) = *overview_gl_area_ref_open.borrow() {
-                                    if o_area.is_realized() {
-                                        o_area.make_current();
-                                        if o_area.error().is_none() {
-                                            if let Some(gpu) =
-                                                overview_gpu_state_open.borrow_mut().as_mut()
-                                            {
-                                                unsafe {
-                                                    gpu.renderer.clear_textures();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                update_window_title(&window_cb, Some(&path));
-                                sync_history_buttons();
-                                let name =
-                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
-                                status_label.set_text(&format!(
-                                    "Geladen: {name} | Zoom: {} | Strokes: {stroke_count}",
-                                    format_zoom(zoom)
-                                ));
-                                queue_both();
-                            }
-                            Err(err) => {
-                                status_label.set_text(&format!("Fehler beim Öffnen: {err}"));
-                            }
-                        }
+                        load_board_from_path(&path);
                     }
                     Err(err) => {
                         if !err.matches(gtk4::DialogError::Dismissed) {
@@ -1191,20 +1262,136 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    let perform_insert = {
+    let insert_file_at_world = {
         let canvas_state = Rc::clone(&canvas_state);
-        let window = window.clone();
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let load_board_from_path = Rc::clone(&load_board_from_path);
+        Rc::new(move |path: &Path, target_world: WorldPoint| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Datei");
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            if ext == "brainstorm" {
+                load_board_from_path(path);
+                return;
+            }
+
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(err) => {
+                    status_label.set_text(&format!("Fehler beim Lesen: {err}"));
+                    return;
+                }
+            };
+
+            let vw = gl_area.width() as f64;
+            let zoom = canvas_state.borrow().camera.zoom;
+
+            match ext.as_str() {
+                "pdf" => match inspect_pdf(&bytes) {
+                    Ok(info) => {
+                        let page_w = (vw.max(400.0) * 0.55) / zoom;
+                        let aspect = info.page_height_pts / info.page_width_pts.max(1.0);
+                        let page_h = page_w * aspect;
+                        let gap = page_w * 0.04;
+                        let start_x = target_world.x - page_w * 0.5;
+                        let start_y = target_world.y - page_h * 0.5;
+
+                        {
+                            let mut state = canvas_state.borrow_mut();
+                            let asset_id =
+                                state.add_media_asset("application/pdf".to_string(), bytes);
+                            let mut items = Vec::with_capacity(info.page_count as usize);
+                            for p in 1..=info.page_count {
+                                let y = start_y + (p - 1) as f64 * (page_h + gap);
+                                items.push((
+                                    asset_id,
+                                    MediaKind::PdfPage { page_index: p },
+                                    start_x,
+                                    y,
+                                    page_w,
+                                    page_h,
+                                ));
+                            }
+                            state.add_media_items_with_undo(items);
+                        }
+
+                        sync_history_buttons();
+                        queue_both();
+                        status_label.set_text(&format!(
+                            "PDF eingefügt: {name} ({} Seiten)",
+                            info.page_count
+                        ));
+                    }
+                    Err(err) => {
+                        status_label.set_text(&format!("Fehler beim PDF-Import: {err}"));
+                    }
+                },
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
+                    match decode_image_bytes(&bytes) {
+                        Ok(decoded) => {
+                            let img_w = (vw.max(400.0) * 0.5) / zoom;
+                            let img_h =
+                                img_w * (decoded.height as f64 / decoded.width.max(1) as f64);
+                            let x = target_world.x - img_w * 0.5;
+                            let y = target_world.y - img_h * 0.5;
+                            let mime = match ext.as_str() {
+                                "png" => "image/png",
+                                "jpg" | "jpeg" => "image/jpeg",
+                                "webp" => "image/webp",
+                                "bmp" => "image/bmp",
+                                "gif" => "image/gif",
+                                _ => "application/octet-stream",
+                            };
+
+                            {
+                                let mut state = canvas_state.borrow_mut();
+                                let asset_id = state.add_media_asset(mime.to_string(), bytes);
+                                state.add_media_items_with_undo(vec![(
+                                    asset_id,
+                                    MediaKind::Image,
+                                    x,
+                                    y,
+                                    img_w,
+                                    img_h,
+                                )]);
+                            }
+
+                            sync_history_buttons();
+                            queue_both();
+                            status_label.set_text(&format!(
+                                "Bild eingefügt: {name} ({}x{})",
+                                decoded.width, decoded.height
+                            ));
+                        }
+                        Err(err) => {
+                            status_label.set_text(&format!("Fehler beim Bild-Import: {err}"));
+                        }
+                    }
+                }
+                _ => {
+                    status_label.set_text(&format!("Nicht unterstütztes Dateiformat: {name}"));
+                }
+            }
+        })
+    };
+
+    let perform_insert = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let window = window.clone();
+        let status_label = status_label.clone();
+        let insert_file_at_world = Rc::clone(&insert_file_at_world);
         Rc::new(move || {
             let dialog = build_media_file_dialog();
             let canvas_state = Rc::clone(&canvas_state);
-            let gl_area = gl_area.clone();
-            let queue_both = Rc::clone(&queue_both);
-            let sync_history_buttons = Rc::clone(&sync_history_buttons);
             let status_label = status_label.clone();
+            let insert_file_at_world = Rc::clone(&insert_file_at_world);
 
             dialog.open(
                 Some(&window),
@@ -1217,118 +1404,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             );
                             return;
                         };
-                        let bytes = match std::fs::read(&path) {
-                            Ok(b) => b,
-                            Err(err) => {
-                                status_label.set_text(&format!("Fehler beim Lesen: {err}"));
-                                return;
-                            }
-                        };
-                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Datei");
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase())
-                            .unwrap_or_default();
-
-                        let vw = gl_area.width() as f64;
-                        let (center, zoom) = {
-                            let state = canvas_state.borrow();
-                            (state.camera.center, state.camera.zoom)
-                        };
-
-                        match ext.as_str() {
-                            "pdf" => match inspect_pdf(&bytes) {
-                                Ok(info) => {
-                                    let page_w = (vw.max(400.0) * 0.55) / zoom;
-                                    let aspect =
-                                        info.page_height_pts / info.page_width_pts.max(1.0);
-                                    let page_h = page_w * aspect;
-                                    let gap = page_w * 0.04;
-                                    let start_x = center.x - page_w * 0.5;
-                                    let start_y = center.y - page_h * 0.5;
-
-                                    {
-                                        let mut state = canvas_state.borrow_mut();
-                                        let asset_id = state
-                                            .add_media_asset("application/pdf".to_string(), bytes);
-                                        let mut items =
-                                            Vec::with_capacity(info.page_count as usize);
-                                        for p in 1..=info.page_count {
-                                            let y = start_y + (p - 1) as f64 * (page_h + gap);
-                                            items.push((
-                                                asset_id,
-                                                MediaKind::PdfPage { page_index: p },
-                                                start_x,
-                                                y,
-                                                page_w,
-                                                page_h,
-                                            ));
-                                        }
-                                        state.add_media_items_with_undo(items);
-                                    }
-
-                                    sync_history_buttons();
-                                    queue_both();
-                                    status_label.set_text(&format!(
-                                        "PDF eingefügt: {name} ({} Seiten)",
-                                        info.page_count
-                                    ));
-                                }
-                                Err(err) => {
-                                    status_label
-                                        .set_text(&format!("Fehler beim PDF-Import: {err}"));
-                                }
-                            },
-                            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
-                                match decode_image_bytes(&bytes) {
-                                    Ok(decoded) => {
-                                        let img_w = (vw.max(400.0) * 0.5) / zoom;
-                                        let img_h = img_w
-                                            * (decoded.height as f64 / decoded.width.max(1) as f64);
-                                        let x = center.x - img_w * 0.5;
-                                        let y = center.y - img_h * 0.5;
-                                        let mime = match ext.as_str() {
-                                            "png" => "image/png",
-                                            "jpg" | "jpeg" => "image/jpeg",
-                                            "webp" => "image/webp",
-                                            "bmp" => "image/bmp",
-                                            "gif" => "image/gif",
-                                            _ => "application/octet-stream",
-                                        };
-
-                                        {
-                                            let mut state = canvas_state.borrow_mut();
-                                            let asset_id =
-                                                state.add_media_asset(mime.to_string(), bytes);
-                                            state.add_media_items_with_undo(vec![(
-                                                asset_id,
-                                                MediaKind::Image,
-                                                x,
-                                                y,
-                                                img_w,
-                                                img_h,
-                                            )]);
-                                        }
-
-                                        sync_history_buttons();
-                                        queue_both();
-                                        status_label.set_text(&format!(
-                                            "Bild eingefügt: {name} ({}x{})",
-                                            decoded.width, decoded.height
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        status_label
-                                            .set_text(&format!("Fehler beim Bild-Import: {err}"));
-                                    }
-                                }
-                            }
-                            _ => {
-                                status_label
-                                    .set_text(&format!("Nicht unterstütztes Dateiformat: {name}"));
-                            }
-                        }
+                        let center = canvas_state.borrow().camera.center;
+                        insert_file_at_world(&path, center);
                     }
                     Err(err) => {
                         if !err.matches(gtk4::DialogError::Dismissed) {
@@ -1366,9 +1443,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
         Rc::new(move || {
             let mut state = canvas_state.borrow_mut();
             if state.undo() {
+                if let Some(id) = selected_media_id.get() {
+                    if state.media_item(id).is_none() {
+                        selected_media_id.set(None);
+                    }
+                }
+                *transform_drag.borrow_mut() = None;
                 let zoom = state.camera.zoom;
                 let stroke_count = state.stroke_count();
                 drop(state);
@@ -1388,9 +1473,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
         Rc::new(move || {
             let mut state = canvas_state.borrow_mut();
             if state.redo() {
+                if let Some(id) = selected_media_id.get() {
+                    if state.media_item(id).is_none() {
+                        selected_media_id.set(None);
+                    }
+                }
+                *transform_drag.borrow_mut() = None;
                 let zoom = state.camera.zoom;
                 let stroke_count = state.stroke_count();
                 drop(state);
@@ -1425,7 +1518,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let pdf_worker = Rc::clone(&pdf_worker);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
         clear_button.connect_clicked(move |_| {
+            pdf_worker.clear_in_flight();
+            selected_media_id.set(None);
+            *transform_drag.borrow_mut() = None;
             let mut state = canvas_state.borrow_mut();
             state.clear();
             let zoom = state.camera.zoom;
@@ -1461,9 +1560,189 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         });
     }
 
+    // Select interaction helpers (shared by GestureStylus & GestureDrag)
+    let begin_select_interaction = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let queue_both = Rc::clone(&queue_both);
+        Rc::new(move |sx: f64, sy: f64, vw: f64, vh: f64| {
+            *transform_drag.borrow_mut() = None;
+            let state = canvas_state.borrow();
+            let world_pt = state.camera.screen_to_world(sx, sy, vw, vh);
+
+            if let Some(sel_id) = selected_media_id.get() {
+                if let Some(item) = state.media_item(sel_id) {
+                    let [tl_w, tr_w, br_w, bl_w] = item.corners_world();
+                    let tl = state.camera.world_to_screen(tl_w, vw, vh);
+                    let tr = state.camera.world_to_screen(tr_w, vw, vh);
+                    let br = state.camera.world_to_screen(br_w, vw, vh);
+                    let bl = state.camera.world_to_screen(bl_w, vw, vh);
+
+                    let screen_w = (tr.0 - tl.0).hypot(tr.1 - tl.1);
+                    let screen_h = (bl.0 - tl.0).hypot(bl.1 - tl.1);
+                    if screen_w >= 2.0 && screen_h >= 2.0 {
+                        let top_mid = ((tl.0 + tr.0) * 0.5, (tl.1 + tr.1) * 0.5);
+                        let up_dx = tl.0 - bl.0;
+                        let up_dy = tl.1 - bl.1;
+                        let up_len = up_dx.hypot(up_dy);
+                        let (ux, uy) = if up_len > 1e-6 {
+                            (up_dx / up_len, up_dy / up_len)
+                        } else {
+                            (0.0, -1.0)
+                        };
+                        let rot_handle = (top_mid.0 + ux * 26.0, top_mid.1 + uy * 26.0);
+
+                        if (sx - rot_handle.0).hypot(sy - rot_handle.1) <= 16.0 {
+                            let orig_center = item.center();
+                            let start_angle =
+                                (world_pt.y - orig_center.y).atan2(world_pt.x - orig_center.x);
+                            *transform_drag.borrow_mut() = Some(TransformDragState {
+                                item_id: sel_id,
+                                before: item.clone(),
+                                mode: TransformMode::Rotate {
+                                    orig_center,
+                                    start_angle,
+                                    orig_rotation: item.rotation,
+                                },
+                            });
+                            drop(state);
+                            queue_both();
+                            return;
+                        }
+
+                        if [tl, tr, br, bl]
+                            .iter()
+                            .any(|&(cx, cy)| (sx - cx).hypot(sy - cy) <= 16.0)
+                        {
+                            let orig_center = item.center();
+                            let orig_dist = (world_pt.x - orig_center.x)
+                                .hypot(world_pt.y - orig_center.y)
+                                .max(1e-6);
+                            *transform_drag.borrow_mut() = Some(TransformDragState {
+                                item_id: sel_id,
+                                before: item.clone(),
+                                mode: TransformMode::Scale {
+                                    orig_center,
+                                    orig_dist,
+                                    orig_w: item.width,
+                                    orig_h: item.height,
+                                },
+                            });
+                            drop(state);
+                            queue_both();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if let Some(hit_id) = state.hit_test_media(world_pt) {
+                selected_media_id.set(Some(hit_id));
+                if let Some(item) = state.media_item(hit_id) {
+                    *transform_drag.borrow_mut() = Some(TransformDragState {
+                        item_id: hit_id,
+                        before: item.clone(),
+                        mode: TransformMode::Move {
+                            start_world: world_pt,
+                            orig_x: item.x,
+                            orig_y: item.y,
+                        },
+                    });
+                }
+            } else {
+                selected_media_id.set(None);
+            }
+
+            drop(state);
+            queue_both();
+        })
+    };
+
+    let update_select_interaction = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let transform_drag = Rc::clone(&transform_drag);
+        let shift_held = Rc::clone(&shift_held);
+        let queue_both = Rc::clone(&queue_both);
+        Rc::new(move |sx: f64, sy: f64, vw: f64, vh: f64| {
+            let drag_opt = transform_drag.borrow().clone();
+            let Some(drag_state) = drag_opt else {
+                return;
+            };
+            let mut state = canvas_state.borrow_mut();
+            let world_pt = state.camera.screen_to_world(sx, sy, vw, vh);
+            let Some(item) = state.media_item_mut(drag_state.item_id) else {
+                return;
+            };
+
+            match drag_state.mode {
+                TransformMode::Move {
+                    start_world,
+                    orig_x,
+                    orig_y,
+                } => {
+                    item.x = orig_x + (world_pt.x - start_world.x);
+                    item.y = orig_y + (world_pt.y - start_world.y);
+                }
+                TransformMode::Scale {
+                    orig_center,
+                    orig_dist,
+                    orig_w,
+                    orig_h,
+                } => {
+                    let dist = (world_pt.x - orig_center.x)
+                        .hypot(world_pt.y - orig_center.y)
+                        .max(1e-6);
+                    let factor = (dist / orig_dist).clamp(0.05, 50.0);
+                    item.width = orig_w * factor;
+                    item.height = orig_h * factor;
+                    item.x = orig_center.x - item.width * 0.5;
+                    item.y = orig_center.y - item.height * 0.5;
+                }
+                TransformMode::Rotate {
+                    orig_center,
+                    start_angle,
+                    orig_rotation,
+                } => {
+                    let angle = (world_pt.y - orig_center.y).atan2(world_pt.x - orig_center.x);
+                    let mut rot = orig_rotation + (angle - start_angle);
+                    if shift_held.get() {
+                        let step = std::f64::consts::PI / 12.0;
+                        rot = (rot / step).round() * step;
+                    }
+                    item.rotation = rot;
+                }
+            }
+            drop(state);
+            queue_both();
+        })
+    };
+
+    let end_select_interaction = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let transform_drag = Rc::clone(&transform_drag);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let queue_both = Rc::clone(&queue_both);
+        Rc::new(move || {
+            let Some(drag_state) = transform_drag.borrow_mut().take() else {
+                return;
+            };
+            let mut state = canvas_state.borrow_mut();
+            if let Some(after) = state.media_item(drag_state.item_id).cloned() {
+                if after != drag_state.before {
+                    state.record_media_transform_undo(drag_state.before, after);
+                    drop(state);
+                    sync_history_buttons();
+                }
+            }
+            queue_both();
+        })
+    };
+
     // Stylus Gesture
     let stylus = GestureStylus::new();
     let stylus_erasing = Rc::new(Cell::new(false));
+    let stylus_selecting = Rc::new(Cell::new(false));
     let stylus_active = Rc::new(Cell::new(false));
     {
         let gl_area_prox = gl_area.clone();
@@ -1481,7 +1760,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let active_color = Rc::clone(&active_color);
         let pen_screen_width = Rc::clone(&pen_screen_width);
         let stylus_erasing = Rc::clone(&stylus_erasing);
+        let stylus_selecting = Rc::clone(&stylus_selecting);
         let stylus_active = Rc::clone(&stylus_active);
+        let begin_select_interaction = Rc::clone(&begin_select_interaction);
 
         stylus.connect_down(move |gesture, x, y| {
             // Claim sequence so GestureDrag (mouse fallback) never fires concurrently for stylus events.
@@ -1495,18 +1776,29 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let vh = gl_area.height() as f64;
             let world_pt = state.camera.screen_to_world(x, y, vw, vh);
             let zoom = state.camera.zoom;
+            let stroke_count = state.stroke_count();
             drop(state);
 
             let side_button_held = gesture
                 .current_event_state()
                 .intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
-            let is_eraser = active_tool.get() == ActiveTool::Eraser
-                || side_button_held
+            let hardware_eraser = side_button_held
                 || gesture
                     .device_tool()
                     .is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
 
-            if is_eraser {
+            if active_tool.get() == ActiveTool::Select && !hardware_eraser {
+                stylus_erasing.set(false);
+                stylus_selecting.set(true);
+                begin_select_interaction(x, y, vw, vh);
+                status_label.set_text(&format!(
+                    "Source: Stylus (Select) | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            } else if active_tool.get() == ActiveTool::Eraser || hardware_eraser {
+                stylus_selecting.set(false);
                 stylus_erasing.set(true);
                 let mut state = canvas_state.borrow_mut();
                 state.begin_erase();
@@ -1520,7 +1812,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     format_zoom(zoom),
                     stroke_count
                 ));
+                queue_both();
             } else {
+                stylus_selecting.set(false);
                 stylus_erasing.set(false);
                 let world_width = pen_screen_width.get() / zoom;
                 canvas_state.borrow_mut().begin_stroke_colored(
@@ -1537,9 +1831,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     format_zoom(zoom),
                     stroke_count
                 ));
+                queue_both();
             }
-
-            queue_both();
         });
     }
 
@@ -1549,13 +1842,21 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let stylus_erasing = Rc::clone(&stylus_erasing);
+        let stylus_selecting = Rc::clone(&stylus_selecting);
+        let update_select_interaction = Rc::clone(&update_select_interaction);
 
         stylus.connect_motion(move |gesture, x, y| {
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
 
-            let state = canvas_state.borrow();
             let vw = gl_area.width() as f64;
             let vh = gl_area.height() as f64;
+
+            if stylus_selecting.get() {
+                update_select_interaction(x, y, vw, vh);
+                return;
+            }
+
+            let state = canvas_state.borrow();
             let world_pt = state.camera.screen_to_world(x, y, vw, vh);
             let zoom = state.camera.zoom;
             drop(state);
@@ -1597,14 +1898,25 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
         let stylus_erasing = Rc::clone(&stylus_erasing);
+        let stylus_selecting = Rc::clone(&stylus_selecting);
         let stylus_active = Rc::clone(&stylus_active);
+        let update_select_interaction = Rc::clone(&update_select_interaction);
+        let end_select_interaction = Rc::clone(&end_select_interaction);
 
         stylus.connect_up(move |gesture, x, y| {
             stylus_active.set(false);
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
-            let state = canvas_state.borrow();
             let vw = gl_area.width() as f64;
             let vh = gl_area.height() as f64;
+
+            if stylus_selecting.get() {
+                update_select_interaction(x, y, vw, vh);
+                end_select_interaction();
+                stylus_selecting.set(false);
+                return;
+            }
+
+            let state = canvas_state.borrow();
             let world_pt = state.camera.screen_to_world(x, y, vw, vh);
             let zoom = state.camera.zoom;
             drop(state);
@@ -1648,6 +1960,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let drag = GestureDrag::new();
     drag.set_button(0);
     let drag_erasing = Rc::new(Cell::new(false));
+    let drag_selecting = Rc::new(Cell::new(false));
     let drag_panning = Rc::new(Cell::new(false));
 
     {
@@ -1661,8 +1974,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let active_color = Rc::clone(&active_color);
         let pen_screen_width = Rc::clone(&pen_screen_width);
         let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_selecting = Rc::clone(&drag_selecting);
         let drag_panning = Rc::clone(&drag_panning);
         let stylus_active = Rc::clone(&stylus_active);
+        let begin_select_interaction = Rc::clone(&begin_select_interaction);
 
         drag.connect_drag_begin(move |gesture, x, y| {
             if stylus_active.get() || !is_pointer_fallback(gesture) {
@@ -1675,6 +1990,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
             if is_panning {
                 drag_erasing.set(false);
+                drag_selecting.set(false);
                 last_pan_offset.set((0.0, 0.0));
             } else {
                 let state = canvas_state.borrow();
@@ -1682,9 +1998,20 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let vh = gl_area.height() as f64;
                 let world_pt = state.camera.screen_to_world(x, y, vw, vh);
                 let zoom = state.camera.zoom;
+                let stroke_count = state.stroke_count();
                 drop(state);
 
-                if active_tool.get() == ActiveTool::Eraser {
+                if active_tool.get() == ActiveTool::Select {
+                    drag_erasing.set(false);
+                    drag_selecting.set(true);
+                    begin_select_interaction(x, y, vw, vh);
+                    status_label.set_text(&format!(
+                        "Source: Mouse (Select) | Pressure: 0.50 | Zoom: {} | Strokes: {}",
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                } else if active_tool.get() == ActiveTool::Eraser {
+                    drag_selecting.set(false);
                     drag_erasing.set(true);
                     let mut state = canvas_state.borrow_mut();
                     state.begin_erase();
@@ -1699,6 +2026,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     ));
                     queue_both();
                 } else {
+                    drag_selecting.set(false);
                     drag_erasing.set(false);
                     let world_width = pen_screen_width.get() / zoom;
                     canvas_state.borrow_mut().begin_stroke_colored(
@@ -1727,8 +2055,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let last_pan_offset = Rc::clone(&last_pan_offset);
         let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_selecting = Rc::clone(&drag_selecting);
         let drag_panning = Rc::clone(&drag_panning);
         let stylus_active = Rc::clone(&stylus_active);
+        let update_select_interaction = Rc::clone(&update_select_interaction);
 
         drag.connect_drag_update(move |gesture, offset_x, offset_y| {
             if stylus_active.get() || !is_pointer_fallback(gesture) {
@@ -1747,9 +2077,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let x = start_x + offset_x;
                 let y = start_y + offset_y;
 
-                let state = canvas_state.borrow();
                 let vw = gl_area.width() as f64;
                 let vh = gl_area.height() as f64;
+
+                if drag_selecting.get() {
+                    update_select_interaction(x, y, vw, vh);
+                    return;
+                }
+
+                let state = canvas_state.borrow();
                 let world_pt = state.camera.screen_to_world(x, y, vw, vh);
                 let zoom = state.camera.zoom;
                 drop(state);
@@ -1782,8 +2118,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
         let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_selecting = Rc::clone(&drag_selecting);
         let drag_panning = Rc::clone(&drag_panning);
         let stylus_active = Rc::clone(&stylus_active);
+        let update_select_interaction = Rc::clone(&update_select_interaction);
+        let end_select_interaction = Rc::clone(&end_select_interaction);
 
         drag.connect_drag_end(move |gesture, offset_x, offset_y| {
             if stylus_active.get() || !is_pointer_fallback(gesture) {
@@ -1791,7 +2130,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             }
 
             if !drag_panning.get() {
-                if drag_erasing.get() {
+                if drag_selecting.get() {
+                    if let Some((start_x, start_y)) = gesture.start_point() {
+                        let x = start_x + offset_x;
+                        let y = start_y + offset_y;
+                        let vw = gl_area.width() as f64;
+                        let vh = gl_area.height() as f64;
+                        update_select_interaction(x, y, vw, vh);
+                    }
+                    end_select_interaction();
+                    drag_selecting.set(false);
+                } else if drag_erasing.get() {
                     canvas_state.borrow_mut().end_erase();
                     drag_erasing.set(false);
                     sync_history_buttons();
@@ -1840,6 +2189,40 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     }
 
     gl_area.add_controller(drag);
+
+    // Drag & Drop for PDFs, images, and .brainstorm files
+    let drop_target = gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    {
+        let canvas_state = Rc::clone(&canvas_state);
+        let gl_area = gl_area.clone();
+        let insert_file_at_world = Rc::clone(&insert_file_at_world);
+        drop_target.connect_drop(move |_target, value, x, y| {
+            let Ok(file_list) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let vw = gl_area.width() as f64;
+            let vh = gl_area.height() as f64;
+            let (target_world, zoom) = {
+                let state = canvas_state.borrow();
+                (
+                    state.camera.screen_to_world(x, y, vw, vh),
+                    state.camera.zoom,
+                )
+            };
+            let mut dropped_any = false;
+            for (idx, file) in file_list.files().into_iter().enumerate() {
+                if let Some(path) = file.path() {
+                    let offset = (idx as f64) * (24.0 / zoom.max(1e-9));
+                    let world_pt =
+                        WorldPoint::new(target_world.x + offset, target_world.y + offset);
+                    insert_file_at_world(&path, world_pt);
+                    dropped_any = true;
+                }
+            }
+            dropped_any
+        });
+    }
+    gl_area.add_controller(drop_target);
 
     // Scroll Zoom (EventControllerScroll)
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
@@ -1951,6 +2334,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let key_controller = EventControllerKey::new();
     {
         let space_held = Rc::clone(&space_held);
+        let shift_held = Rc::clone(&shift_held);
         let perform_undo = Rc::clone(&perform_undo);
         let perform_redo = Rc::clone(&perform_redo);
         let perform_save = Rc::clone(&perform_save);
@@ -1959,9 +2343,21 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let perform_insert = Rc::clone(&perform_insert);
         let pen_btn = pen_btn.clone();
         let eraser_btn = eraser_btn.clone();
+        let select_btn = select_btn.clone();
         let color_btns = color_btns.clone();
+        let canvas_state = Rc::clone(&canvas_state);
+        let selected_media_id = Rc::clone(&selected_media_id);
+        let transform_drag = Rc::clone(&transform_drag);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let queue_both = Rc::clone(&queue_both);
+        let status_label = status_label.clone();
 
         key_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
+            if keyval == gdk::Key::Shift_L || keyval == gdk::Key::Shift_R {
+                shift_held.set(true);
+                return glib::Propagation::Proceed;
+            }
+
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
 
@@ -2005,6 +2401,36 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             } else if keyval == gdk::Key::e || keyval == gdk::Key::E {
                 eraser_btn.set_active(true);
                 glib::Propagation::Stop
+            } else if keyval == gdk::Key::v || keyval == gdk::Key::V {
+                select_btn.set_active(true);
+                glib::Propagation::Stop
+            } else if keyval == gdk::Key::Delete || keyval == gdk::Key::BackSpace {
+                if let Some(id) = selected_media_id.get() {
+                    let mut state = canvas_state.borrow_mut();
+                    let removed = state.remove_media_item_with_undo(id);
+                    let zoom = state.camera.zoom;
+                    let stroke_count = state.stroke_count();
+                    drop(state);
+                    selected_media_id.set(None);
+                    *transform_drag.borrow_mut() = None;
+                    if removed {
+                        sync_history_buttons();
+                        status_label.set_text(&format!(
+                            "Medium gelöscht | Zoom: {} | Strokes: {}",
+                            format_zoom(zoom),
+                            stroke_count
+                        ));
+                    }
+                    queue_both();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            } else if keyval == gdk::Key::Escape {
+                selected_media_id.set(None);
+                *transform_drag.borrow_mut() = None;
+                queue_both();
+                glib::Propagation::Stop
             } else if let Some(idx) = match keyval {
                 gdk::Key::_1 => Some(0),
                 gdk::Key::_2 => Some(1),
@@ -2026,12 +2452,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
     {
         let space_held = Rc::clone(&space_held);
+        let shift_held = Rc::clone(&shift_held);
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
         key_controller.connect_key_released(move |_controller, keyval, _keycode, state| {
+            if keyval == gdk::Key::Shift_L || keyval == gdk::Key::Shift_R {
+                shift_held.set(false);
+                return;
+            }
             if state.contains(gdk::ModifierType::CONTROL_MASK) {
                 return;
             }
@@ -2074,6 +2505,44 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         });
     }
     window.add_controller(key_controller);
+
+    // Lightweight timer polling asynchronous PDF renders and uploading textures to GPU
+    let window_alive = Rc::new(Cell::new(true));
+    {
+        let window_alive = Rc::clone(&window_alive);
+        window.connect_destroy(move |_| {
+            window_alive.set(false);
+        });
+    }
+    {
+        let pdf_worker = Rc::clone(&pdf_worker);
+        let gl_area = gl_area.clone();
+        let gpu_state = Rc::clone(&gpu_state);
+        let queue_both = Rc::clone(&queue_both);
+        let window_alive = Rc::clone(&window_alive);
+        glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+            if !window_alive.get() {
+                return glib::ControlFlow::Break;
+            }
+            let results = pdf_worker.poll_results();
+            if !results.is_empty() && gl_area.is_realized() {
+                gl_area.make_current();
+                if gl_area.error().is_none() {
+                    if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                        for res in results {
+                            let asset_id = res.asset_id;
+                            let page_index = res.page_index;
+                            let decoded = res.into_decoded_image();
+                            gpu.renderer
+                                .upload_decoded_texture(asset_id, page_index, &decoded);
+                        }
+                    }
+                }
+                queue_both();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     if let Some(msg) = initial_status {
         status_label.set_text(&msg);

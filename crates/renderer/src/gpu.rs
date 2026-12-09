@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use brainstorm_core::{BBox, Camera, CanvasState, MediaKind, Stroke, WorldPoint};
 use glow::HasContext;
 
-use crate::media::{
-    decode_image_bytes, render_pdf_page_rgba, target_pdf_width_bucket, DecodedImage,
-};
+use crate::media::{decode_image_bytes, target_pdf_width_bucket, DecodedImage, PdfRenderWorker};
 use crate::{
     adaptive_grid_spacing, classify_stroke_lod_with_config, clip_segment_to_rect, RenderConfig,
     RenderStats, StrokeLod,
@@ -35,11 +33,15 @@ struct TexVertex {
     uv: [f32; 2],
 }
 
+const MAX_VRAM_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+
 struct CachedTexture {
     texture: glow::Texture,
     tex_width: u32,
     #[allow(dead_code)]
     tex_height: u32,
+    byte_size: usize,
+    last_used_frame: u64,
 }
 
 unsafe fn as_byte_slice<T>(slice: &[T]) -> &[u8] {
@@ -68,6 +70,8 @@ pub struct GpuRenderer {
     tex_locs: TexUniforms,
 
     textures: HashMap<(u64, u32), CachedTexture>,
+    total_texture_bytes: usize,
+    frame_counter: u64,
     pub instances: Vec<CapsuleInstance>,
     pub poly_verts: Vec<PolyVertex>,
     queried_entries: Vec<(u64, usize)>,
@@ -358,10 +362,58 @@ impl GpuRenderer {
             poly_locs,
             tex_locs,
             textures: HashMap::new(),
+            total_texture_bytes: 0,
+            frame_counter: 0,
             instances: Vec::new(),
             poly_verts: Vec::new(),
             queried_entries: Vec::new(),
         })
+    }
+
+    pub fn upload_decoded_texture(&mut self, asset_id: u64, page_index: u32, img: &DecodedImage) {
+        if img.width == 0 || img.height == 0 {
+            return;
+        }
+        let key = (asset_id, page_index);
+        if let Some(existing) = self.textures.get(&key) {
+            if existing.tex_width > img.width {
+                return;
+            }
+        }
+        self.insert_texture_with_lru(key, img);
+    }
+
+    fn insert_texture_with_lru(&mut self, key: (u64, u32), img: &DecodedImage) {
+        unsafe {
+            let Ok(mut cached) = upload_rgba_texture(&self.gl, img) else {
+                return;
+            };
+            cached.last_used_frame = self.frame_counter;
+            let new_bytes = cached.byte_size;
+
+            if let Some(old) = self.textures.insert(key, cached) {
+                self.total_texture_bytes = self.total_texture_bytes.saturating_sub(old.byte_size);
+                self.gl.delete_texture(old.texture);
+            }
+            self.total_texture_bytes = self.total_texture_bytes.saturating_add(new_bytes);
+
+            while self.total_texture_bytes > MAX_VRAM_TEXTURE_BYTES && self.textures.len() > 1 {
+                let oldest_key = self
+                    .textures
+                    .iter()
+                    .filter(|(&k, _)| k != key)
+                    .min_by_key(|(_, v)| v.last_used_frame)
+                    .map(|(&k, _)| k);
+                let Some(evict_key) = oldest_key else {
+                    break;
+                };
+                if let Some(evicted) = self.textures.remove(&evict_key) {
+                    self.total_texture_bytes =
+                        self.total_texture_bytes.saturating_sub(evicted.byte_size);
+                    self.gl.delete_texture(evicted.texture);
+                }
+            }
+        }
     }
 
     pub fn render(
@@ -380,6 +432,8 @@ impl GpuRenderer {
             logical_w,
             logical_h,
             scale_factor,
+            None,
+            None,
         )
     }
 
@@ -394,8 +448,12 @@ impl GpuRenderer {
         logical_w: f64,
         logical_h: f64,
         scale_factor: i32,
+        selected_media_id: Option<u64>,
+        pdf_worker: Option<&PdfRenderWorker>,
     ) -> RenderStats {
         let mut stats = RenderStats::default();
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let is_overview = lod_reference.is_some();
         let camera = camera_override.unwrap_or(&state.camera);
         let ref_cam = match lod_reference {
             Some((rc, _)) => rc,
@@ -403,24 +461,25 @@ impl GpuRenderer {
         };
 
         unsafe {
-            let gl = &self.gl;
-            gl.viewport(
+            self.gl.viewport(
                 0,
                 0,
                 (logical_w as i32) * scale_factor,
                 (logical_h as i32) * scale_factor,
             );
 
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.enable(glow::BLEND);
+            self.gl
+                .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
 
             // -----------------------------------------------------------------
             // Pass 1: Dot-Grid
             // -----------------------------------------------------------------
             if !config.show_grid {
-                gl.clear_color(1.0, 1.0, 1.0, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
+                self.gl.clear_color(1.0, 1.0, 1.0, 1.0);
+                self.gl.clear(glow::COLOR_BUFFER_BIT);
             } else {
+                let gl = &self.gl;
                 gl.use_program(Some(self.grid_program));
 
                 let fine_spacing = adaptive_grid_spacing(camera.zoom, 24.0);
@@ -472,26 +531,27 @@ impl GpuRenderer {
             // Pass 1.5: Media (Images & PDF Pages)
             // -----------------------------------------------------------------
             if !state.media_items().is_empty() {
-                let mut pdf_renders_this_frame: u32 = 0;
-                let mut tex_program_bound = false;
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                enum ActiveMediaProgram {
+                    None,
+                    Tex,
+                    Poly,
+                }
+                let mut active_prog = ActiveMediaProgram::None;
 
                 for item in state.media_items() {
                     if !item.bounds().intersects(&viewport_world) {
                         continue;
                     }
 
-                    let (x0, y0) = camera.world_to_screen(
-                        WorldPoint::new(item.x, item.y),
-                        logical_w,
-                        logical_h,
-                    );
-                    let (x1, y1) = camera.world_to_screen(
-                        WorldPoint::new(item.x + item.width, item.y + item.height),
-                        logical_w,
-                        logical_h,
-                    );
-                    let screen_w = (x1 - x0).abs();
-                    let screen_h = (y1 - y0).abs();
+                    let [tl_w, tr_w, br_w, bl_w] = item.corners_world();
+                    let (tl_x, tl_y) = camera.world_to_screen(tl_w, logical_w, logical_h);
+                    let (tr_x, tr_y) = camera.world_to_screen(tr_w, logical_w, logical_h);
+                    let (br_x, br_y) = camera.world_to_screen(br_w, logical_w, logical_h);
+                    let (bl_x, bl_y) = camera.world_to_screen(bl_w, logical_w, logical_h);
+
+                    let screen_w = (tr_x - tl_x).hypot(tr_y - tl_y);
+                    let screen_h = (bl_x - tl_x).hypot(bl_y - tl_y);
                     if screen_w < 2.0 || screen_h < 2.0 {
                         continue;
                     }
@@ -503,46 +563,62 @@ impl GpuRenderer {
 
                     let desired_w = target_pdf_width_bucket(screen_w * scale_factor.max(1) as f64);
 
+                    let mut tex_to_draw: Option<glow::Texture> = None;
+                    let mut draw_paper_placeholder = false;
+
                     match item.kind {
                         MediaKind::Image => {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                self.textures.entry(key)
-                            {
+                            if !self.textures.contains_key(&key) {
                                 if let Some(asset) = state.media_asset(item.asset_id) {
                                     if let Ok(decoded) = decode_image_bytes(&asset.data) {
-                                        if let Ok(cached) = upload_rgba_texture(gl, &decoded) {
-                                            e.insert(cached);
-                                        }
+                                        self.insert_texture_with_lru(key, &decoded);
                                     }
                                 }
                             }
+                            if let Some(cached) = self.textures.get_mut(&key) {
+                                cached.last_used_frame = self.frame_counter;
+                                tex_to_draw = Some(cached.texture);
+                            }
                         }
                         MediaKind::PdfPage { page_index } => {
-                            let should_render = match self.textures.get(&key) {
-                                None => true,
-                                Some(cached) => {
-                                    cached.tex_width < desired_w && pdf_renders_this_frame < 2
+                            if is_overview {
+                                draw_paper_placeholder = true;
+                            } else {
+                                let mut needs_request = false;
+                                if let Some(cached) = self.textures.get_mut(&key) {
+                                    cached.last_used_frame = self.frame_counter;
+                                    tex_to_draw = Some(cached.texture);
+                                    if cached.tex_width < desired_w {
+                                        needs_request = true;
+                                    }
+                                } else {
+                                    draw_paper_placeholder = true;
+                                    needs_request = true;
                                 }
-                            };
-                            if should_render {
-                                if let Some(asset) = state.media_asset(item.asset_id) {
-                                    pdf_renders_this_frame += 1;
-                                    if let Ok(decoded) =
-                                        render_pdf_page_rgba(&asset.data, page_index, desired_w)
+                                if needs_request {
+                                    if let (Some(worker), Some(asset)) =
+                                        (pdf_worker, state.media_asset(item.asset_id))
                                     {
-                                        if let Ok(cached) = upload_rgba_texture(gl, &decoded) {
-                                            if let Some(old) = self.textures.insert(key, cached) {
-                                                gl.delete_texture(old.texture);
-                                            }
-                                        }
+                                        worker.request_page(
+                                            item.asset_id,
+                                            page_index,
+                                            desired_w,
+                                            &asset.data,
+                                        );
                                     }
                                 }
                             }
                         }
                     }
 
-                    if let Some(cached) = self.textures.get(&key) {
-                        if !tex_program_bound {
+                    let tl = [tl_x as f32, tl_y as f32];
+                    let tr = [tr_x as f32, tr_y as f32];
+                    let br = [br_x as f32, br_y as f32];
+                    let bl = [bl_x as f32, bl_y as f32];
+
+                    if let Some(texture) = tex_to_draw {
+                        let gl = &self.gl;
+                        if active_prog != ActiveMediaProgram::Tex {
                             gl.use_program(Some(self.tex_program));
                             gl.uniform_2_f32(
                                 Some(&self.tex_locs.u_viewport),
@@ -553,41 +629,92 @@ impl GpuRenderer {
                             gl.active_texture(glow::TEXTURE0);
                             gl.bind_vertex_array(Some(self.tex_vao));
                             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.tex_vbo));
-                            tex_program_bound = true;
+                            active_prog = ActiveMediaProgram::Tex;
                         }
 
-                        let x0f = x0 as f32;
-                        let y0f = y0 as f32;
-                        let x1f = x1 as f32;
-                        let y1f = y1 as f32;
                         let verts = [
                             TexVertex {
-                                pos: [x0f, y0f],
+                                pos: tl,
                                 uv: [0.0, 0.0],
                             },
                             TexVertex {
-                                pos: [x1f, y0f],
+                                pos: tr,
                                 uv: [1.0, 0.0],
                             },
                             TexVertex {
-                                pos: [x1f, y1f],
+                                pos: br,
                                 uv: [1.0, 1.0],
                             },
                             TexVertex {
-                                pos: [x0f, y0f],
+                                pos: tl,
                                 uv: [0.0, 0.0],
                             },
                             TexVertex {
-                                pos: [x1f, y1f],
+                                pos: br,
                                 uv: [1.0, 1.0],
                             },
                             TexVertex {
-                                pos: [x0f, y1f],
+                                pos: bl,
                                 uv: [0.0, 1.0],
                             },
                         ];
 
-                        gl.bind_texture(glow::TEXTURE_2D, Some(cached.texture));
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.buffer_data_u8_slice(
+                            glow::ARRAY_BUFFER,
+                            as_byte_slice(&verts),
+                            glow::STREAM_DRAW,
+                        );
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    } else if draw_paper_placeholder {
+                        let gl = &self.gl;
+                        if active_prog != ActiveMediaProgram::Poly {
+                            if active_prog == ActiveMediaProgram::Tex {
+                                gl.bind_texture(glow::TEXTURE_2D, None);
+                            }
+                            gl.use_program(Some(self.poly_program));
+                            gl.uniform_2_f32(
+                                Some(&self.poly_locs.u_viewport),
+                                logical_w as f32,
+                                logical_h as f32,
+                            );
+                            gl.bind_vertex_array(Some(self.poly_vao));
+                            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.poly_vbo));
+                            active_prog = ActiveMediaProgram::Poly;
+                        }
+
+                        let paper_color = if is_overview {
+                            [0.97, 0.97, 0.98, 0.95]
+                        } else {
+                            [1.0, 1.0, 1.0, 1.0]
+                        };
+                        let verts = [
+                            PolyVertex {
+                                pos: tl,
+                                color: paper_color,
+                            },
+                            PolyVertex {
+                                pos: tr,
+                                color: paper_color,
+                            },
+                            PolyVertex {
+                                pos: br,
+                                color: paper_color,
+                            },
+                            PolyVertex {
+                                pos: tl,
+                                color: paper_color,
+                            },
+                            PolyVertex {
+                                pos: br,
+                                color: paper_color,
+                            },
+                            PolyVertex {
+                                pos: bl,
+                                color: paper_color,
+                            },
+                        ];
+
                         gl.buffer_data_u8_slice(
                             glow::ARRAY_BUFFER,
                             as_byte_slice(&verts),
@@ -597,12 +724,12 @@ impl GpuRenderer {
                     }
 
                     if matches!(item.kind, MediaKind::PdfPage { .. }) {
-                        let border_color = [0.75, 0.77, 0.82, 0.9];
+                        let border_color = if is_overview {
+                            [0.65, 0.68, 0.74, 0.9]
+                        } else {
+                            [0.75, 0.77, 0.82, 0.9]
+                        };
                         let border_r = 0.5;
-                        let tl = [x0 as f32, y0 as f32];
-                        let tr = [x1 as f32, y0 as f32];
-                        let br = [x1 as f32, y1 as f32];
-                        let bl = [x0 as f32, y1 as f32];
                         for (p0, p1) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
                             self.instances.push(CapsuleInstance {
                                 p0,
@@ -615,12 +742,17 @@ impl GpuRenderer {
                     }
                 }
 
-                if tex_program_bound {
-                    gl.bind_texture(glow::TEXTURE_2D, None);
+                if active_prog != ActiveMediaProgram::None {
+                    let gl = &self.gl;
+                    if active_prog == ActiveMediaProgram::Tex {
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                    }
                     gl.bind_vertex_array(None);
                     gl.bind_buffer(glow::ARRAY_BUFFER, None);
                 }
             }
+
+            let gl = &self.gl;
 
             // -----------------------------------------------------------------
             // Pass 2 & 3: Strokes (Collect & Render)
@@ -984,6 +1116,96 @@ impl GpuRenderer {
                 }
             }
 
+            // Auswahl-Overlay für selektiertes MediaItem in der Hauptansicht
+            if !is_overview {
+                if let Some(sel_id) = selected_media_id {
+                    if let Some(item) = state.media_item(sel_id) {
+                        let [tl_w, tr_w, br_w, bl_w] = item.corners_world();
+                        let (tl_x, tl_y) = camera.world_to_screen(tl_w, logical_w, logical_h);
+                        let (tr_x, tr_y) = camera.world_to_screen(tr_w, logical_w, logical_h);
+                        let (br_x, br_y) = camera.world_to_screen(br_w, logical_w, logical_h);
+                        let (bl_x, bl_y) = camera.world_to_screen(bl_w, logical_w, logical_h);
+
+                        let screen_w = (tr_x - tl_x).hypot(tr_y - tl_y);
+                        let screen_h = (bl_x - tl_x).hypot(bl_y - tl_y);
+                        if screen_w >= 2.0 && screen_h >= 2.0 {
+                            let sel_color = [0.15, 0.45, 0.95, 0.95];
+                            let handle_fill = [1.0, 1.0, 1.0, 1.0];
+                            let tl = [tl_x as f32, tl_y as f32];
+                            let tr = [tr_x as f32, tr_y as f32];
+                            let br = [br_x as f32, br_y as f32];
+                            let bl = [bl_x as f32, bl_y as f32];
+
+                            for (p0, p1) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
+                                self.instances.push(CapsuleInstance {
+                                    p0,
+                                    p1,
+                                    r0: 1.5,
+                                    r1: 1.5,
+                                    color: sel_color,
+                                });
+                            }
+
+                            // Dreh-Handle 26 px oberhalb der oberen Mitte
+                            let top_mid = [(tl_x + tr_x) * 0.5, (tl_y + tr_y) * 0.5];
+                            let up_dx = tl_x - bl_x;
+                            let up_dy = tl_y - bl_y;
+                            let up_len = up_dx.hypot(up_dy);
+                            let (ux, uy) = if up_len > 1e-6 {
+                                (up_dx / up_len, up_dy / up_len)
+                            } else {
+                                (0.0, -1.0)
+                            };
+                            let rot_pos = [
+                                (top_mid[0] + ux * 26.0) as f32,
+                                (top_mid[1] + uy * 26.0) as f32,
+                            ];
+                            let top_mid_f = [top_mid[0] as f32, top_mid[1] as f32];
+
+                            self.instances.push(CapsuleInstance {
+                                p0: top_mid_f,
+                                p1: rot_pos,
+                                r0: 1.25,
+                                r1: 1.25,
+                                color: sel_color,
+                            });
+
+                            for corner in [tl, tr, br, bl] {
+                                self.instances.push(CapsuleInstance {
+                                    p0: corner,
+                                    p1: corner,
+                                    r0: 6.0,
+                                    r1: 6.0,
+                                    color: sel_color,
+                                });
+                                self.instances.push(CapsuleInstance {
+                                    p0: corner,
+                                    p1: corner,
+                                    r0: 3.8,
+                                    r1: 3.8,
+                                    color: handle_fill,
+                                });
+                            }
+
+                            self.instances.push(CapsuleInstance {
+                                p0: rot_pos,
+                                p1: rot_pos,
+                                r0: 6.0,
+                                r1: 6.0,
+                                color: sel_color,
+                            });
+                            self.instances.push(CapsuleInstance {
+                                p0: rot_pos,
+                                p1: rot_pos,
+                                r0: 3.8,
+                                r1: 3.8,
+                                color: handle_fill,
+                            });
+                        }
+                    }
+                }
+            }
+
             // Render Capsule Instances
             if !self.instances.is_empty() {
                 gl.use_program(Some(self.capsule_program));
@@ -1041,6 +1263,7 @@ impl GpuRenderer {
         for (_, cached) in self.textures.drain() {
             gl.delete_texture(cached.texture);
         }
+        self.total_texture_bytes = 0;
     }
 
     /// # Safety
@@ -1104,10 +1327,13 @@ unsafe fn upload_rgba_texture(
     );
     gl.generate_mipmap(glow::TEXTURE_2D);
     gl.bind_texture(glow::TEXTURE_2D, None);
+    let byte_size = img.rgba.len();
     Ok(CachedTexture {
         texture: tex,
         tex_width: img.width,
         tex_height: img.height,
+        byte_size,
+        last_used_frame: 0,
     })
 }
 

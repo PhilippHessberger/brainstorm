@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS media_items (
     x REAL NOT NULL,
     y REAL NOT NULL,
     width REAL NOT NULL,
-    height REAL NOT NULL
+    height REAL NOT NULL,
+    rotation REAL NOT NULL DEFAULT 0.0
 );
 ";
 
@@ -92,6 +93,16 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
 
     tx.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("Schema-Erstellung fehlgeschlagen: {e}"))?;
+
+    if !table_has_column(&tx, "media_items", "rotation")? {
+        tx.execute(
+            "ALTER TABLE media_items ADD COLUMN rotation REAL NOT NULL DEFAULT 0.0",
+            [],
+        )
+        .map_err(|e| {
+            format!("Migration der Tabelle 'media_items' (rotation) fehlgeschlagen: {e}")
+        })?;
+    }
 
     let cam_x = state.camera.center.x.to_string();
     let cam_y = state.camera.center.y.to_string();
@@ -194,8 +205,8 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
         let mut insert_item = tx
             .prepare_cached(
                 "INSERT INTO media_items (
-                    id, asset_id, kind, page_index, x, y, width, height
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    id, asset_id, kind, page_index, x, y, width, height, rotation
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )
             .map_err(|e| format!("MediaItem-Insert-Statement fehlgeschlagen: {e}"))?;
 
@@ -219,6 +230,7 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
                     item.y,
                     item.width,
                     item.height,
+                    item.rotation,
                 ])
                 .map_err(|e| format!("Einfügen von MediaItem {} fehlgeschlagen: {e}", item.id))?;
         }
@@ -240,6 +252,31 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
         .optional()
         .map_err(|e| format!("Schema-Prüfung für '{table_name}' fehlgeschlagen: {e}"))?;
     Ok(found.is_some())
+}
+
+fn table_has_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+) -> Result<bool, String> {
+    let sql = format!("PRAGMA table_info({table_name})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("PRAGMA table_info für '{table_name}' fehlgeschlagen: {e}"))?;
+    let mut rows = stmt.query([]).map_err(|e| {
+        format!("Lesen von PRAGMA table_info für '{table_name}' fehlgeschlagen: {e}")
+    })?;
+    while let Some(row) = rows.next().map_err(|e| {
+        format!("Iterieren von PRAGMA table_info für '{table_name}' fehlgeschlagen: {e}")
+    })? {
+        let name: String = row
+            .get(1)
+            .map_err(|e| format!("Spaltenname aus PRAGMA table_info ungültig: {e}"))?;
+        if name == column_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_meta_f64(conn: &Connection, key: &str) -> Option<f64> {
@@ -369,11 +406,16 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
                 assets.push(MediaAsset { id, mime, data });
             }
 
+            let has_rotation = table_has_column(&conn, "media_items", "rotation")?;
+            let item_sql = if has_rotation {
+                "SELECT id, asset_id, kind, page_index, x, y, width, height, rotation
+                 FROM media_items ORDER BY id ASC"
+            } else {
+                "SELECT id, asset_id, kind, page_index, x, y, width, height
+                 FROM media_items ORDER BY id ASC"
+            };
             let mut item_stmt = conn
-                .prepare(
-                    "SELECT id, asset_id, kind, page_index, x, y, width, height
-                     FROM media_items ORDER BY id ASC",
-                )
+                .prepare(item_sql)
                 .map_err(|e| format!("Abfrage der media_items-Tabelle fehlgeschlagen: {e}"))?;
             let mut item_rows = item_stmt
                 .query([])
@@ -426,6 +468,12 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
                 let height: f64 = row
                     .get(7)
                     .map_err(|e| format!("Ungültige Höhe für MediaItem {id}: {e}"))?;
+                let rotation: f64 = if has_rotation {
+                    row.get(8)
+                        .map_err(|e| format!("Ungültige Rotation für MediaItem {id}: {e}"))?
+                } else {
+                    0.0
+                };
 
                 items.push(MediaItem {
                     id,
@@ -435,6 +483,7 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
                     y,
                     width,
                     height,
+                    rotation,
                 });
             }
 
@@ -611,10 +660,10 @@ mod tests {
         state.append_point(WorldPoint::new(120.0, 45.0), 0.9);
         state.end_stroke();
 
-        // Add an image asset + item
+        // Add an image asset + item (and rotate it)
         let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 42, 99];
         let img_asset_id = state.add_media_asset("image/png".to_string(), png_bytes.clone());
-        state.add_media_items_with_undo(vec![(
+        let img_ids = state.add_media_items_with_undo(vec![(
             img_asset_id,
             MediaKind::Image,
             -50.0,
@@ -622,6 +671,7 @@ mod tests {
             640.0,
             480.0,
         )]);
+        state.media_item_mut(img_ids[0]).unwrap().rotation = 0.75;
 
         // Add a 2-page PDF asset + 2 MediaItems
         let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF".to_vec();
@@ -677,6 +727,7 @@ mod tests {
                 y: 100.0,
                 width: 640.0,
                 height: 480.0,
+                rotation: 0.75,
             }
         );
         assert_eq!(
@@ -689,6 +740,7 @@ mod tests {
                 y: 0.0,
                 width: 595.0,
                 height: 842.0,
+                rotation: 0.0,
             }
         );
         assert_eq!(
@@ -701,8 +753,71 @@ mod tests {
                 y: 862.0,
                 width: 595.0,
                 height: 842.0,
+                rotation: 0.0,
             }
         );
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_load_legacy_media_without_rotation_and_resave() {
+        let path = temp_board_path("legacy_media_no_rotation");
+        cleanup_sqlite_files(&path);
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE strokes (
+                    id INTEGER PRIMARY KEY,
+                    base_width REAL NOT NULL,
+                    color_r REAL NOT NULL,
+                    color_g REAL NOT NULL,
+                    color_b REAL NOT NULL,
+                    min_x REAL NOT NULL,
+                    min_y REAL NOT NULL,
+                    max_x REAL NOT NULL,
+                    max_y REAL NOT NULL,
+                    points BLOB NOT NULL
+                );
+                CREATE TABLE media_assets (
+                    id INTEGER PRIMARY KEY,
+                    mime TEXT NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE TABLE media_items (
+                    id INTEGER PRIMARY KEY,
+                    asset_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    x REAL NOT NULL,
+                    y REAL NOT NULL,
+                    width REAL NOT NULL,
+                    height REAL NOT NULL
+                );
+                INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                INSERT INTO media_assets (id, mime, data) VALUES (1, 'image/png', X'89504E47');
+                INSERT INTO media_items (id, asset_id, kind, page_index, x, y, width, height)
+                    VALUES (1, 1, 'image', 0, 12.0, 34.0, 200.0, 100.0);
+                ",
+            )
+            .unwrap();
+        }
+
+        let mut loaded =
+            load_board(&path).expect("legacy board with media_items without rotation should load");
+        assert_eq!(loaded.media_items().len(), 1);
+        assert_eq!(loaded.media_items()[0].rotation, 0.0);
+
+        // Rotate and re-save: should ALTER TABLE and persist rotation cleanly
+        loaded.media_item_mut(1).unwrap().rotation = 1.25;
+        save_board(&path, &loaded).expect("resaving migrated board should succeed");
+
+        let reloaded = load_board(&path).expect("reloaded migrated board should load");
+        assert_eq!(reloaded.media_items().len(), 1);
+        assert_eq!(reloaded.media_items()[0].rotation, 1.25);
 
         cleanup_sqlite_files(&path);
     }

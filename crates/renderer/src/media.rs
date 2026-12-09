@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -223,10 +225,198 @@ pub fn target_pdf_width_bucket(screen_w: f64) -> u32 {
         512
     } else if screen_w <= 1024.0 {
         1024
-    } else if screen_w <= 2048.0 {
-        2048
     } else {
-        3072
+        2048
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfResult {
+    pub asset_id: u64,
+    pub page_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl PdfResult {
+    pub fn into_decoded_image(self) -> DecodedImage {
+        DecodedImage {
+            width: self.width,
+            height: self.height,
+            rgba: self.rgba,
+        }
+    }
+}
+
+struct PdfJob {
+    generation: u64,
+    asset_id: u64,
+    page_index: u32,
+    target_width: u32,
+    pdf_bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct WorkerShared {
+    generation: u64,
+    in_flight: HashSet<(u64, u32, u32)>,
+    failed: HashSet<(u64, u32, u32)>,
+    asset_cache: HashMap<u64, Arc<Vec<u8>>>,
+}
+
+pub struct PdfRenderWorker {
+    job_tx: Option<mpsc::Sender<PdfJob>>,
+    result_rx: Mutex<mpsc::Receiver<PdfResult>>,
+    shared: Arc<Mutex<WorkerShared>>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for PdfRenderWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PdfRenderWorker {
+    pub fn new() -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<PdfJob>();
+        let (result_tx, result_rx) = mpsc::channel::<PdfResult>();
+        let shared = Arc::new(Mutex::new(WorkerShared::default()));
+        let shared_worker = Arc::clone(&shared);
+
+        let handle = std::thread::Builder::new()
+            .name("pdf-render-worker".to_string())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let is_stale = {
+                        let guard = shared_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.generation != job.generation
+                    };
+                    if is_stale {
+                        continue;
+                    }
+
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        render_pdf_page_rgba(&job.pdf_bytes, job.page_index, job.target_width)
+                    }));
+
+                    let key = (job.asset_id, job.page_index, job.target_width);
+                    let send_payload = {
+                        let mut guard = shared_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.generation != job.generation {
+                            None
+                        } else {
+                            guard.in_flight.remove(&key);
+                            match res {
+                                Ok(Ok(decoded)) => Some(PdfResult {
+                                    asset_id: job.asset_id,
+                                    page_index: job.page_index,
+                                    width: decoded.width,
+                                    height: decoded.height,
+                                    rgba: decoded.rgba,
+                                }),
+                                Ok(Err(_)) | Err(_) => {
+                                    guard.failed.insert(key);
+                                    None
+                                }
+                            }
+                        }
+                    };
+
+                    if let Some(payload) = send_payload {
+                        if result_tx.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let job_tx = if handle.is_some() { Some(job_tx) } else { None };
+        Self {
+            job_tx,
+            result_rx: Mutex::new(result_rx),
+            shared,
+            worker_thread: handle,
+        }
+    }
+
+    pub fn request_page(
+        &self,
+        asset_id: u64,
+        page_index: u32,
+        target_width: u32,
+        pdf_bytes: &[u8],
+    ) {
+        let Some(tx) = &self.job_tx else {
+            return;
+        };
+        let key = (asset_id, page_index, target_width);
+        let (generation, shared_bytes) = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_flight.contains(&key) || guard.failed.contains(&key) {
+                return;
+            }
+            guard.in_flight.insert(key);
+
+            let needs_insert = match guard.asset_cache.get(&asset_id) {
+                Some(existing) => existing.len() != pdf_bytes.len(),
+                None => true,
+            };
+            if needs_insert {
+                guard
+                    .asset_cache
+                    .insert(asset_id, Arc::new(pdf_bytes.to_vec()));
+            }
+            let Some(bytes_arc) = guard.asset_cache.get(&asset_id).map(Arc::clone) else {
+                guard.in_flight.remove(&key);
+                return;
+            };
+            (guard.generation, bytes_arc)
+        };
+
+        let job = PdfJob {
+            generation,
+            asset_id,
+            page_index,
+            target_width,
+            pdf_bytes: shared_bytes,
+        };
+        if tx.send(job).is_err() {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == generation {
+                guard.in_flight.remove(&key);
+            }
+        }
+    }
+
+    pub fn poll_results(&self) -> Vec<PdfResult> {
+        let mut results = Vec::new();
+        let rx = self.result_rx.lock().unwrap_or_else(|e| e.into_inner());
+        while let Ok(res) = rx.try_recv() {
+            results.push(res);
+        }
+        results
+    }
+
+    pub fn clear_in_flight(&self) {
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight.clear();
+            guard.failed.clear();
+            guard.asset_cache.clear();
+        }
+        let rx = self.result_rx.lock().unwrap_or_else(|e| e.into_inner());
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+impl Drop for PdfRenderWorker {
+    fn drop(&mut self) {
+        self.job_tx.take();
+        let _ = self.worker_thread.take();
     }
 }
 
@@ -274,7 +464,25 @@ mod tests {
         assert_eq!(target_pdf_width_bucket(1024.0), 1024);
         assert_eq!(target_pdf_width_bucket(1024.1), 2048);
         assert_eq!(target_pdf_width_bucket(2048.0), 2048);
-        assert_eq!(target_pdf_width_bucket(2048.1), 3072);
-        assert_eq!(target_pdf_width_bucket(5000.0), 3072);
+        assert_eq!(target_pdf_width_bucket(2048.1), 2048);
+        assert_eq!(target_pdf_width_bucket(5000.0), 2048);
+    }
+
+    #[test]
+    fn test_pdf_worker_dedup_and_clear_in_flight() {
+        let worker = PdfRenderWorker::new();
+        assert!(worker.poll_results().is_empty());
+
+        // Request an invalid PDF twice; should deduplicate and never panic
+        worker.request_page(1, 1, 512, b"not-a-pdf");
+        worker.request_page(1, 1, 512, b"not-a-pdf");
+
+        // Wait briefly for worker thread to process the invalid job
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(worker.poll_results().is_empty());
+
+        // Clear in-flight and asset cache on simulated board switch
+        worker.clear_in_flight();
+        assert!(worker.poll_results().is_empty());
     }
 }
