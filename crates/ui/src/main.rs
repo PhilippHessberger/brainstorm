@@ -156,104 +156,96 @@ fn build_ui(app: &Application) {
                 }
             }
 
-            // Helper to draw a stroke with LOD step + per-segment viewport clipping (prevents Cairo overflow at extreme zoom)
-            let max_line_width = vw.max(vh) * 2.0;
-            let draw_stroke_lod_impl = |cr: &gtk4::cairo::Context,
-                                        stroke: &brainstorm_core::Stroke,
-                                        step: usize| {
-                let len = stroke.points.len();
-                if len == 0 {
-                    return;
-                }
-
-                cr.set_source_rgb(0.1, 0.1, 0.1);
-                cr.set_line_cap(gtk4::cairo::LineCap::Round);
-                cr.set_line_join(gtk4::cairo::LineJoin::Round);
-
-                let step = step.max(1);
-                let first = stroke.points[0];
-                let (mut prev_sx, mut prev_sy) = state.camera.world_to_screen(first.pos, vw, vh);
-
-                if len == 1 {
-                    let raw_width =
-                        stroke.base_width * state.camera.zoom * (0.2 + 1.3 * first.pressure as f64);
-                    let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
-                    let line_width = raw_width.clamp(0.5, max_line_width);
-                    let pad = line_width * 0.6 + 4.0;
-                    if prev_sx >= -pad
-                        && prev_sx <= vw + pad
-                        && prev_sy >= -pad
-                        && prev_sy <= vh + pad
-                    {
-                        cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
-                        cr.set_line_width(line_width);
-                        cr.arc(
-                            prev_sx,
-                            prev_sy,
-                            line_width * 0.5,
-                            0.0,
-                            std::f64::consts::PI * 2.0,
-                        );
-                        let _ = cr.fill();
+            // Helper to draw a stroke with geometry-preserving screen-space LOD + per-segment clipping
+            let max_line_width = vw.max(vh) * 8.0;
+            let draw_stroke_lod_impl =
+                |cr: &gtk4::cairo::Context,
+                 stroke: &brainstorm_core::Stroke,
+                 min_segment_px: f64| {
+                    let len = stroke.points.len();
+                    if len == 0 {
+                        return;
                     }
-                    return;
-                }
 
-                let mut prev_pressure = first.pressure;
-                let draw_clipped_segment =
-                    |x0: f64, y0: f64, x1: f64, y1: f64, p0: f32, p1: f32| {
-                        let avg_pressure = (p0 + p1) * 0.5;
+                    cr.set_source_rgb(0.1, 0.1, 0.1);
+                    cr.set_line_cap(gtk4::cairo::LineCap::Round);
+                    cr.set_line_join(gtk4::cairo::LineJoin::Round);
+
+                    let first = stroke.points[0];
+                    let (mut prev_sx, mut prev_sy) =
+                        state.camera.world_to_screen(first.pos, vw, vh);
+
+                    if len == 1 {
                         let raw_width = stroke.base_width
                             * state.camera.zoom
-                            * (0.2 + 1.3 * avg_pressure as f64);
+                            * (0.2 + 1.3 * first.pressure as f64);
                         let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
                         let line_width = raw_width.clamp(0.5, max_line_width);
                         let pad = line_width * 0.6 + 4.0;
-
-                        if let Some(((cx0, cy0), (cx1, cy1))) =
-                            clip_segment_to_rect(x0, y0, x1, y1, -pad, -pad, vw + pad, vh + pad)
+                        if prev_sx >= -pad
+                            && prev_sx <= vw + pad
+                            && prev_sy >= -pad
+                            && prev_sy <= vh + pad
                         {
                             cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
                             cr.set_line_width(line_width);
-                            cr.move_to(cx0, cy0);
-                            cr.line_to(cx1, cy1);
-                            let _ = cr.stroke();
+                            cr.arc(
+                                prev_sx,
+                                prev_sy,
+                                line_width * 0.5,
+                                0.0,
+                                std::f64::consts::PI * 2.0,
+                            );
+                            let _ = cr.fill();
                         }
-                    };
+                        return;
+                    }
 
-                let mut idx = step;
-                while idx < len {
-                    let pt = stroke.points[idx];
-                    let (curr_sx, curr_sy) = state.camera.world_to_screen(pt.pos, vw, vh);
-                    draw_clipped_segment(
-                        prev_sx,
-                        prev_sy,
-                        curr_sx,
-                        curr_sy,
-                        prev_pressure,
-                        pt.pressure,
-                    );
-                    prev_sx = curr_sx;
-                    prev_sy = curr_sy;
-                    prev_pressure = pt.pressure;
-                    idx += step;
-                }
+                    let mut prev_pressure = first.pressure;
+                    let min_dist_sq = min_segment_px * min_segment_px;
+                    let draw_clipped_segment =
+                        |x0: f64, y0: f64, x1: f64, y1: f64, p0: f32, p1: f32| {
+                            let avg_pressure = (p0 + p1) * 0.5;
+                            let raw_width = stroke.base_width
+                                * state.camera.zoom
+                                * (0.2 + 1.3 * avg_pressure as f64);
+                            let alpha = (raw_width / 0.5).clamp(0.04, 1.0);
+                            let line_width = raw_width.clamp(0.5, max_line_width);
+                            let pad = line_width * 0.6 + 4.0;
 
-                // Ensure final point is always drawn if step skipped over it
-                let last_idx = len - 1;
-                if !last_idx.is_multiple_of(step) {
-                    let pt = stroke.points[last_idx];
-                    let (curr_sx, curr_sy) = state.camera.world_to_screen(pt.pos, vw, vh);
-                    draw_clipped_segment(
-                        prev_sx,
-                        prev_sy,
-                        curr_sx,
-                        curr_sy,
-                        prev_pressure,
-                        pt.pressure,
-                    );
-                }
-            };
+                            if let Some(((cx0, cy0), (cx1, cy1))) =
+                                clip_segment_to_rect(x0, y0, x1, y1, -pad, -pad, vw + pad, vh + pad)
+                            {
+                                cr.set_source_rgba(0.1, 0.1, 0.1, alpha);
+                                cr.set_line_width(line_width);
+                                cr.move_to(cx0, cy0);
+                                cr.line_to(cx1, cy1);
+                                let _ = cr.stroke();
+                            }
+                        };
+
+                    let last_idx = len - 1;
+                    for (i, pt) in stroke.points.iter().enumerate().skip(1) {
+                        let (curr_sx, curr_sy) = state.camera.world_to_screen(pt.pos, vw, vh);
+                        let dx = curr_sx - prev_sx;
+                        let dy = curr_sy - prev_sy;
+                        // Only skip intermediate points that are sub-pixel close on screen; never distort geometry.
+                        if i != last_idx && (dx * dx + dy * dy) < min_dist_sq {
+                            continue;
+                        }
+                        draw_clipped_segment(
+                            prev_sx,
+                            prev_sy,
+                            curr_sx,
+                            curr_sy,
+                            prev_pressure,
+                            pt.pressure,
+                        );
+                        prev_sx = curr_sx;
+                        prev_sy = curr_sy;
+                        prev_pressure = pt.pressure;
+                    }
+                };
 
             // 2. Render completed strokes with LOD classification
             for stroke in &state.strokes {
@@ -268,15 +260,15 @@ fn build_ui(app: &Application) {
                             let _ = cr.fill();
                         }
                     }
-                    StrokeLod::Full { step } => {
-                        draw_stroke_lod_impl(cr, stroke, step);
+                    StrokeLod::Full { min_segment_px } => {
+                        draw_stroke_lod_impl(cr, stroke, min_segment_px);
                     }
                 }
             }
 
-            // 3. Draw active stroke fully (step = 1)
+            // 3. Draw active stroke fully
             if let Some(ref stroke) = state.active_stroke {
-                draw_stroke_lod_impl(cr, stroke, 1);
+                draw_stroke_lod_impl(cr, stroke, 0.0);
             }
         });
     }

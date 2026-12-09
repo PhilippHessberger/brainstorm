@@ -12,14 +12,15 @@ impl ScreenPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StrokeLod {
     /// Outside viewport or too small to draw.
     Culled,
     /// Tiny on screen (e.g. 0.5..2.5 px): render as a subtle dot hint so the user sees there is detail inside.
     DotHint,
-    /// Visible in full detail; `step` >= 1 can skip intermediate points when zoomed out.
-    Full { step: usize },
+    /// Visible in full detail; intermediate points closer than `min_segment_px` on screen may be skipped
+    /// without altering visible geometry.
+    Full { min_segment_px: f64 },
 }
 
 pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BBox) -> StrokeLod {
@@ -50,15 +51,9 @@ pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BB
         return StrokeLod::DotHint;
     }
 
-    let pt_count = stroke.points.len();
-    let step = if pt_count <= 64 {
-        1
-    } else {
-        ((pt_count as f64) / (screen_extent * 2.0).max(96.0)).floor() as usize
-    };
-    let step = step.max(1);
-
-    StrokeLod::Full { step }
+    StrokeLod::Full {
+        min_segment_px: 1.5,
+    }
 }
 
 /// Clips a 2D line segment `(x0, y0) -> (x1, y1)` against the axis-aligned rectangle
@@ -234,10 +229,12 @@ mod tests {
         let mut stroke_full = Stroke::new(5.0);
         stroke_full.push_point(WorldPoint::new(0.0, 0.0), 1.0);
         stroke_full.push_point(WorldPoint::new(50.0, 50.0), 1.0);
-        // screen_extent = (50 + 5) * 1.0 = 55.0 -> Full { step: 1 } (since <= 64 points)
+        // screen_extent = (50 + 5) * 1.0 = 55.0 -> Full with screen-space distance filtering
         assert_eq!(
             classify_stroke_lod(&stroke_full, &camera, &viewport_world),
-            StrokeLod::Full { step: 1 }
+            StrokeLod::Full {
+                min_segment_px: 1.5
+            }
         );
     }
 
