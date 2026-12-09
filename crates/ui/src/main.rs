@@ -452,6 +452,13 @@ fn build_ui(app: &Application) {
     ));
     debug_panel.append(&color_lod_check);
 
+    let continuous_redraw_check = CheckButton::with_label("Continuous Redraw (VSync)");
+    continuous_redraw_check.set_active(false);
+    continuous_redraw_check.set_tooltip_text(Some(
+        "Rendert jeden Display-Frame (VSync) kontinuierlich neu für Live-Performance-Messungen. Standardmäßig aus (0% Last im Leerlauf).",
+    ));
+    debug_panel.append(&continuous_redraw_check);
+
     let legend_label = Label::new(None);
     legend_label.set_xalign(0.0);
     legend_label.set_wrap(true);
@@ -481,6 +488,27 @@ fn build_ui(app: &Application) {
 
     let reset_defaults_btn = Button::with_label("Reset Defaults");
     debug_panel.append(&reset_defaults_btn);
+
+    // Continuous redraw tick callback (only active when benchmark checkbox is checked)
+    {
+        let tick_id: Rc<RefCell<Option<gtk4::TickCallbackId>>> = Rc::new(RefCell::new(None));
+        let gl_area_tick = gl_area.clone();
+        let qb = Rc::clone(&queue_both);
+        continuous_redraw_check.connect_toggled(move |chk| {
+            if chk.is_active() {
+                if tick_id.borrow().is_none() {
+                    let qb_inner = Rc::clone(&qb);
+                    let id = gl_area_tick.add_tick_callback(move |_widget, _clock| {
+                        qb_inner();
+                        glib::ControlFlow::Continue
+                    });
+                    *tick_id.borrow_mut() = Some(id);
+                }
+            } else if let Some(id) = tick_id.borrow_mut().take() {
+                id.remove();
+            }
+        });
+    }
 
     // Connect spin & check callbacks to update RenderConfig and queue render
     {
