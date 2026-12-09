@@ -275,10 +275,17 @@ impl Default for ToolbarLayout {
     }
 }
 
-fn drag_handle_slot(tb: &ToolbarConfig) -> Option<HexCoord> {
-    let min_col = tb.cells.iter().map(|c| c.coord.col).min()?;
-    let min_row = tb.cells.iter().map(|c| c.coord.row).min()?;
-    Some(HexCoord::new(min_col - 1, min_row))
+pub fn drag_handle_slot(tb: &ToolbarConfig) -> HexCoord {
+    if let Some(anchor) = tb
+        .cells
+        .iter()
+        .map(|c| c.coord)
+        .min_by_key(|c| (c.row, c.col))
+    {
+        HexCoord::new(anchor.col - 1, anchor.row)
+    } else {
+        HexCoord::new(-1, 0)
+    }
 }
 
 fn nearest_free_neighbor(
@@ -387,7 +394,7 @@ impl ToolbarLayout {
                 if let Some(target_tb) = self.toolbars.iter_mut().find(|tb| tb.id == target_tb_id) {
                     let occupied: HashSet<HexCoord> =
                         target_tb.cells.iter().map(|c| c.coord).collect();
-                    let reserved = drag_handle_slot(target_tb);
+                    let reserved = Some(drag_handle_slot(target_tb));
                     let fallback = nearest_free_neighbor(coord, &occupied, reserved);
                     if let Some(cell) = target_tb.cells.iter_mut().find(|c| c.coord == coord) {
                         cell.item = item;
@@ -458,7 +465,7 @@ impl ToolbarLayout {
 
         if let Some(target_tb) = self.toolbars.iter_mut().find(|tb| tb.id == target_id) {
             let occupied: HashSet<HexCoord> = target_tb.cells.iter().map(|c| c.coord).collect();
-            let reserved = drag_handle_slot(target_tb);
+            let reserved = Some(drag_handle_slot(target_tb));
             let chosen = if let Some(add_cell) = target_tb
                 .cells
                 .iter()
@@ -582,9 +589,10 @@ impl ToolbarLayout {
     }
 
     pub fn free_neighbor_slots(tb: &ToolbarConfig) -> Vec<HexCoord> {
-        let Some(reserved) = drag_handle_slot(tb) else {
+        if tb.cells.is_empty() {
             return Vec::new();
-        };
+        }
+        let reserved = drag_handle_slot(tb);
         let occupied: HashSet<HexCoord> = tb.cells.iter().map(|c| c.coord).collect();
         let mut seen = HashSet::new();
         let mut slots = Vec::new();
@@ -1069,5 +1077,28 @@ mod tests {
             ToolbarLayout::from_conf_str(legacy_v2),
             ToolbarLayout::default()
         );
+    }
+
+    #[test]
+    fn drag_handle_slot_is_adjacent_to_top_left_existing_tile() {
+        let tb = ToolbarConfig {
+            id: 1,
+            x: 0,
+            y: 0,
+            vertical: false,
+            cells: vec![
+                HexCell {
+                    coord: HexCoord::new(2, 0),
+                    item: ToolItemId::Pen,
+                },
+                HexCell {
+                    coord: HexCoord::new(0, 1),
+                    item: ToolItemId::Eraser,
+                },
+            ],
+        };
+        let handle = drag_handle_slot(&tb);
+        assert_eq!(handle, HexCoord::new(1, 0));
+        assert!(hex_neighbors(HexCoord::new(2, 0)).contains(&handle));
     }
 }

@@ -16,7 +16,9 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use theme::ThemeConfig;
-use toolbar::{cell_pixel_pos, HexCoord, ToolItemId, ToolbarLayout, HEX_H, HEX_W};
+use toolbar::{
+    cell_pixel_pos, drag_handle_slot, HexCoord, ToolItemId, ToolbarLayout, HEX_H, HEX_W,
+};
 
 const APP_ID: &str = "com.github.phil.brainstorm";
 const DEFAULT_WINDOW_TITLE: &str = "Brainstorm – GPU Infinite Canvas";
@@ -300,6 +302,59 @@ fn item_tooltip(item: ToolItemId) -> String {
         ToolItemId::Fullscreen => "Vollbild umschalten (F11)".to_string(),
         ToolItemId::Debug => "Debug-Ansicht & LOD-Parameter ein-/ausblenden".to_string(),
     }
+}
+
+fn item_foreground(
+    item: ToolItemId,
+    is_fullscreen: bool,
+    theme_popover: Option<Popover>,
+) -> HexForeground {
+    match item {
+        ToolItemId::Pen => HexForeground::Icon("document-edit-symbolic".to_string()),
+        ToolItemId::Eraser => HexForeground::Icon("edit-clear-symbolic".to_string()),
+        ToolItemId::Select => HexForeground::Icon("object-select-symbolic".to_string()),
+        ToolItemId::ColorAdd => HexForeground::Icon("color-select-symbolic".to_string()),
+        ToolItemId::SizeSmall => HexForeground::Label(WIDTH_DEFS[0].0.to_string()),
+        ToolItemId::SizeMedium => HexForeground::Label(WIDTH_DEFS[1].0.to_string()),
+        ToolItemId::SizeLarge => HexForeground::Label(WIDTH_DEFS[2].0.to_string()),
+        ToolItemId::Undo => HexForeground::Icon("edit-undo-symbolic".to_string()),
+        ToolItemId::Redo => HexForeground::Icon("edit-redo-symbolic".to_string()),
+        ToolItemId::ResetView => HexForeground::Icon("view-restore-symbolic".to_string()),
+        ToolItemId::Clear => HexForeground::Icon("user-trash-symbolic".to_string()),
+        ToolItemId::Open => HexForeground::Icon("document-open-symbolic".to_string()),
+        ToolItemId::Save => HexForeground::Icon("document-save-symbolic".to_string()),
+        ToolItemId::Insert => HexForeground::Icon("insert-image-symbolic".to_string()),
+        ToolItemId::Theme => HexForeground::ThemeMenu {
+            popover: theme_popover,
+        },
+        ToolItemId::Fullscreen => HexForeground::Icon(
+            if is_fullscreen {
+                "view-restore-symbolic"
+            } else {
+                "view-fullscreen-symbolic"
+            }
+            .to_string(),
+        ),
+        ToolItemId::Debug => HexForeground::Icon("utilities-system-monitor-symbolic".to_string()),
+        _ => HexForeground::None,
+    }
+}
+
+fn attach_hex_click<F>(tile: &Overlay, w: f64, h: f64, on_click: F)
+where
+    F: Fn() + 'static,
+{
+    let click = GestureClick::new();
+    click.set_button(1);
+    click.connect_pressed(|gesture, _n_press, _x, _y| {
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+    });
+    click.connect_released(move |_gesture, _n_press, x, y| {
+        if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
+            on_click();
+        }
+    });
+    tile.add_controller(click);
 }
 
 fn attach_tile_drag_source(widget: &gtk4::Widget, item: ToolItemId, w: i32, h: i32) {
@@ -1936,9 +1991,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     (HEX_W as i32, HEX_H as i32)
                 };
 
-                let orig_min_col = tb.cells.iter().map(|c| c.coord.col).min().unwrap_or(0);
-                let orig_min_row = tb.cells.iter().map(|c| c.coord.row).min().unwrap_or(0);
-                let handle_coord = HexCoord::new(orig_min_col - 1, orig_min_row);
+                let handle_coord = drag_handle_slot(tb);
                 let ghost_slots = if editing {
                     ToolbarLayout::free_neighbor_slots(tb)
                 } else {
@@ -2137,57 +2190,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         _ => color_fill.is_some_and(|c| colors_match(c, active_color.get())),
                     };
 
-                    let foreground = match item {
-                        ToolItemId::Pen => {
-                            HexForeground::Icon("document-edit-symbolic".to_string())
-                        }
-                        ToolItemId::Eraser => {
-                            HexForeground::Icon("edit-clear-symbolic".to_string())
-                        }
-                        ToolItemId::Select => {
-                            HexForeground::Icon("object-select-symbolic".to_string())
-                        }
-                        ToolItemId::ColorAdd => {
-                            HexForeground::Icon("color-select-symbolic".to_string())
-                        }
-                        ToolItemId::SizeSmall => HexForeground::Label(WIDTH_DEFS[0].0.to_string()),
-                        ToolItemId::SizeMedium => HexForeground::Label(WIDTH_DEFS[1].0.to_string()),
-                        ToolItemId::SizeLarge => HexForeground::Label(WIDTH_DEFS[2].0.to_string()),
-                        ToolItemId::Undo => HexForeground::Icon("edit-undo-symbolic".to_string()),
-                        ToolItemId::Redo => HexForeground::Icon("edit-redo-symbolic".to_string()),
-                        ToolItemId::ResetView => {
-                            HexForeground::Icon("view-restore-symbolic".to_string())
-                        }
-                        ToolItemId::Clear => HexForeground::Icon("user-trash-symbolic".to_string()),
-                        ToolItemId::Open => {
-                            HexForeground::Icon("document-open-symbolic".to_string())
-                        }
-                        ToolItemId::Save => {
-                            HexForeground::Icon("document-save-symbolic".to_string())
-                        }
-                        ToolItemId::Insert => {
-                            HexForeground::Icon("insert-image-symbolic".to_string())
-                        }
-                        ToolItemId::Theme => HexForeground::ThemeMenu {
-                            popover: if editing {
-                                None
-                            } else {
-                                Some(build_theme_popover())
-                            },
-                        },
-                        ToolItemId::Fullscreen => HexForeground::Icon(
-                            if is_fullscreen.get() {
-                                "view-restore-symbolic"
-                            } else {
-                                "view-fullscreen-symbolic"
-                            }
-                            .to_string(),
-                        ),
-                        ToolItemId::Debug => {
-                            HexForeground::Icon("utilities-system-monitor-symbolic".to_string())
-                        }
-                        _ => HexForeground::None,
+                    let theme_popover = if item == ToolItemId::Theme && !editing {
+                        Some(build_theme_popover())
+                    } else {
+                        None
                     };
+                    let foreground = item_foreground(item, is_fullscreen.get(), theme_popover);
 
                     let tip = item_tooltip(item);
                     let (tile, img_opt) = build_hex_tile(
@@ -2443,26 +2451,30 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             }
 
             if editing {
-                let banner = gtk4::Box::new(Orientation::Vertical, 6);
+                let banner = gtk4::Fixed::new();
                 banner.add_css_class("floating-toolbar-banner");
                 banner.set_halign(gtk4::Align::Center);
                 banner.set_valign(gtk4::Align::Start);
                 banner.set_margin_top(12);
 
-                // Row 1: Action symbols (+, conceal, reset, done)
-                let row1 = gtk4::Box::new(Orientation::Horizontal, 6);
-                row1.add_css_class("floating-toolbar");
-                row1.set_halign(gtk4::Align::Center);
-
-                let new_tb_drop_btn = Button::from_icon_name("list-add-symbolic");
-                new_tb_drop_btn.add_css_class("tool-cell");
-                new_tb_drop_btn.add_css_class("edit-drop-zone");
-                new_tb_drop_btn.set_tooltip_text(Some("Tile hierher ziehen für eine neue Toolbar"));
+                // Row 0 (col = 0..4): Action hexagon tiles (+, conceal, reset, done)
+                let (new_tb_tile, _) = build_hex_tile(
+                    false,
+                    HexTileStyle {
+                        color_fill: None,
+                        is_active: false,
+                        is_ghost: false,
+                    },
+                    HexForeground::Icon("list-add-symbolic".to_string()),
+                    Some("Tile hierher ziehen für eine neue Toolbar"),
+                    &theme_config,
+                    &active_hex_drawing_areas,
+                );
                 {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    let btn_w: gtk4::Widget = new_tb_drop_btn.clone().upcast();
-                    attach_tile_drop_target(&btn_w, move |src_item| {
+                    let tile_w: gtk4::Widget = new_tb_tile.clone().upcast();
+                    attach_tile_drop_target(&tile_w, move |src_item| {
                         toolbar_layout
                             .borrow_mut()
                             .split_item_to_new_toolbar(src_item, 200, 140);
@@ -2470,68 +2482,82 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         schedule_rebuild();
                     });
                 }
-                row1.append(&new_tb_drop_btn);
+                let (p0x, p0y) = cell_pixel_pos(HexCoord::new(0, 0), 0, 0, false);
+                banner.put(&new_tb_tile, p0x, p0y);
 
-                let hide_drop_btn = Button::from_icon_name("view-conceal-symbolic");
-                hide_drop_btn.add_css_class("tool-cell");
-                hide_drop_btn.add_css_class("edit-drop-zone");
-                hide_drop_btn.set_tooltip_text(Some("Tile hierher ziehen zum Verstecken"));
+                let (hide_tile, _) = build_hex_tile(
+                    false,
+                    HexTileStyle {
+                        color_fill: None,
+                        is_active: false,
+                        is_ghost: false,
+                    },
+                    HexForeground::Icon("view-conceal-symbolic".to_string()),
+                    Some("Tile hierher ziehen zum Verstecken"),
+                    &theme_config,
+                    &active_hex_drawing_areas,
+                );
                 {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    let btn_w: gtk4::Widget = hide_drop_btn.clone().upcast();
-                    attach_tile_drop_target(&btn_w, move |src_item| {
+                    let tile_w: gtk4::Widget = hide_tile.clone().upcast();
+                    attach_tile_drop_target(&tile_w, move |src_item| {
                         toolbar_layout.borrow_mut().hide_item(src_item);
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
                     });
                 }
-                row1.append(&hide_drop_btn);
+                let (p1x, p1y) = cell_pixel_pos(HexCoord::new(1, 0), 0, 0, false);
+                banner.put(&hide_tile, p1x, p1y);
 
-                let reset_layout_btn = Button::from_icon_name("edit-undo-symbolic");
-                reset_layout_btn.add_css_class("tool-cell");
-                reset_layout_btn.set_tooltip_text(Some("Standard-Toolbar-Layout wiederherstellen"));
+                let (reset_tile, _) = build_hex_tile(
+                    false,
+                    HexTileStyle {
+                        color_fill: None,
+                        is_active: false,
+                        is_ghost: false,
+                    },
+                    HexForeground::Icon("edit-undo-symbolic".to_string()),
+                    Some("Standard-Toolbar-Layout wiederherstellen"),
+                    &theme_config,
+                    &active_hex_drawing_areas,
+                );
                 {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    reset_layout_btn.connect_clicked(move |_| {
+                    attach_hex_click(&reset_tile, HEX_W, HEX_H, move || {
                         *toolbar_layout.borrow_mut() = ToolbarLayout::default();
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
                     });
                 }
-                row1.append(&reset_layout_btn);
+                let (p2x, p2y) = cell_pixel_pos(HexCoord::new(2, 0), 0, 0, false);
+                banner.put(&reset_tile, p2x, p2y);
 
-                let done_btn = Button::from_icon_name("object-select-symbolic");
-                done_btn.add_css_class("tool-cell");
-                done_btn.set_tooltip_text(Some("Toolbar-Edit-Modus beenden (Esc)"));
+                let (done_tile, _) = build_hex_tile(
+                    false,
+                    HexTileStyle {
+                        color_fill: None,
+                        is_active: false,
+                        is_ghost: false,
+                    },
+                    HexForeground::Icon("object-select-symbolic".to_string()),
+                    Some("Toolbar-Edit-Modus beenden (Esc)"),
+                    &theme_config,
+                    &active_hex_drawing_areas,
+                );
                 {
                     let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    done_btn.connect_clicked(move |_| {
+                    attach_hex_click(&done_tile, HEX_W, HEX_H, move || {
                         toolbar_edit_mode.set(false);
                         schedule_rebuild();
                     });
                 }
-                row1.append(&done_btn);
-                banner.append(&row1);
+                let (p3x, p3y) = cell_pixel_pos(HexCoord::new(3, 0), 0, 0, false);
+                banner.put(&done_tile, p3x, p3y);
 
-                // Row 2: Hidden items tray
-                let row2 = gtk4::Box::new(Orientation::Horizontal, 4);
-                row2.add_css_class("hidden-tray");
-                row2.set_halign(gtk4::Align::Center);
-
-                {
-                    let toolbar_layout = Rc::clone(&toolbar_layout);
-                    let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    let row2_w: gtk4::Widget = row2.clone().upcast();
-                    attach_tile_drop_target(&row2_w, move |src_item| {
-                        toolbar_layout.borrow_mut().hide_item(src_item);
-                        toolbar_layout.borrow().save();
-                        schedule_rebuild();
-                    });
-                }
-
+                // Row 1 (col = 0..N): Hidden items tray interlocked below row 0
                 if layout_snapshot.hidden_items.is_empty() {
                     let (empty_ghost, _) = build_hex_tile(
                         false,
@@ -2545,6 +2571,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         &theme_config,
                         &active_hex_drawing_areas,
                     );
+                    empty_ghost.add_css_class("hidden-tray");
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let ghost_w: gtk4::Widget = empty_ghost.clone().upcast();
@@ -2553,62 +2580,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
                     });
-                    row2.append(&empty_ghost);
+                    let (gx, gy) = cell_pixel_pos(HexCoord::new(0, 1), 0, 0, false);
+                    banner.put(&empty_ghost, gx, gy);
                 } else {
                     for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
                         let color_fill = hidden_item.stroke_color();
-                        let foreground = match hidden_item {
-                            ToolItemId::Pen => {
-                                HexForeground::Icon("document-edit-symbolic".to_string())
-                            }
-                            ToolItemId::Eraser => {
-                                HexForeground::Icon("edit-clear-symbolic".to_string())
-                            }
-                            ToolItemId::Select => {
-                                HexForeground::Icon("object-select-symbolic".to_string())
-                            }
-                            ToolItemId::ColorAdd => {
-                                HexForeground::Icon("color-select-symbolic".to_string())
-                            }
-                            ToolItemId::SizeSmall => {
-                                HexForeground::Label(WIDTH_DEFS[0].0.to_string())
-                            }
-                            ToolItemId::SizeMedium => {
-                                HexForeground::Label(WIDTH_DEFS[1].0.to_string())
-                            }
-                            ToolItemId::SizeLarge => {
-                                HexForeground::Label(WIDTH_DEFS[2].0.to_string())
-                            }
-                            ToolItemId::Undo => {
-                                HexForeground::Icon("edit-undo-symbolic".to_string())
-                            }
-                            ToolItemId::Redo => {
-                                HexForeground::Icon("edit-redo-symbolic".to_string())
-                            }
-                            ToolItemId::ResetView => {
-                                HexForeground::Icon("view-restore-symbolic".to_string())
-                            }
-                            ToolItemId::Clear => {
-                                HexForeground::Icon("user-trash-symbolic".to_string())
-                            }
-                            ToolItemId::Open => {
-                                HexForeground::Icon("document-open-symbolic".to_string())
-                            }
-                            ToolItemId::Save => {
-                                HexForeground::Icon("document-save-symbolic".to_string())
-                            }
-                            ToolItemId::Insert => {
-                                HexForeground::Icon("insert-image-symbolic".to_string())
-                            }
-                            ToolItemId::Theme => HexForeground::ThemeMenu { popover: None },
-                            ToolItemId::Fullscreen => {
-                                HexForeground::Icon("view-fullscreen-symbolic".to_string())
-                            }
-                            ToolItemId::Debug => {
-                                HexForeground::Icon("utilities-system-monitor-symbolic".to_string())
-                            }
-                            _ => HexForeground::None,
-                        };
+                        let foreground = item_foreground(hidden_item, is_fullscreen.get(), None);
                         let (hidden_tile, _) = build_hex_tile(
                             false,
                             HexTileStyle {
@@ -2621,6 +2598,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             &theme_config,
                             &active_hex_drawing_areas,
                         );
+                        hidden_tile.add_css_class("hidden-tray");
                         hidden_tile.add_css_class(if idx % 2 == 0 {
                             "hex-tile-wiggle"
                         } else {
@@ -2628,11 +2606,19 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         });
                         let hidden_w: gtk4::Widget = hidden_tile.clone().upcast();
                         attach_tile_drag_source(&hidden_w, hidden_item, HEX_W as i32, HEX_H as i32);
-                        row2.append(&hidden_tile);
+                        {
+                            let toolbar_layout = Rc::clone(&toolbar_layout);
+                            let schedule_rebuild = Rc::clone(&schedule_rebuild);
+                            attach_tile_drop_target(&hidden_w, move |src_item| {
+                                toolbar_layout.borrow_mut().hide_item(src_item);
+                                toolbar_layout.borrow().save();
+                                schedule_rebuild();
+                            });
+                        }
+                        let (hx, hy) = cell_pixel_pos(HexCoord::new(idx as i32, 1), 0, 0, false);
+                        banner.put(&hidden_tile, hx, hy);
                     }
                 }
-
-                banner.append(&row2);
 
                 canvas_overlay.add_overlay(&banner);
                 active_toolbar_widgets.borrow_mut().push(banner.upcast());

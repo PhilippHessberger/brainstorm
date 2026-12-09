@@ -114,7 +114,6 @@ impl ThemeConfig {
         let ui_fg = css_rgb(self.ui_fg);
         let ui_accent = css_rgb(self.ui_accent);
         let accent_fg = contrasting_fg(self.ui_accent);
-        let toolbar_bg = css_rgba(self.ui_bg, 0.94);
         let border_subtle = css_rgba(self.ui_fg, 0.14);
         let border_strong = css_rgba(self.ui_fg, 0.24);
         let ui_border = css_rgba(self.ui_fg, 0.28);
@@ -126,11 +125,6 @@ impl ThemeConfig {
             "rgba(255, 255, 255, 0.72)".to_string()
         } else {
             "rgba(15, 18, 24, 0.55)".to_string()
-        };
-        let shadow_color = if relative_luminance(self.ui_bg) > 0.5 {
-            "rgba(15, 23, 42, 0.14)"
-        } else {
-            "rgba(0, 0, 0, 0.42)"
         };
 
         format!(
@@ -243,12 +237,11 @@ impl ThemeConfig {
                 padding: 0;
             }}
             .floating-toolbar-banner {{
-                background-color: {toolbar_bg};
+                background-color: transparent;
                 color: {ui_fg};
-                border-radius: 14px;
-                padding: 5px 10px;
-                border: 1px solid {border_subtle};
-                box-shadow: 0 4px 16px {shadow_color};
+                border: none;
+                box-shadow: none;
+                padding: 0;
             }}
             .hidden-tray {{
                 opacity: 0.65;
