@@ -15,7 +15,7 @@ const PEN_SCREEN_WIDTH: f64 = 4.0;
 
 struct GpuState {
     renderer: GpuRenderer,
-    _epoxy_lib: libloading::Library,
+    _gl_libs: Vec<libloading::Library>,
 }
 
 fn is_pointer_fallback(gesture: &GestureDrag) -> bool {
@@ -92,44 +92,64 @@ fn build_ui(app: &Application) {
                 return;
             }
 
-            let lib = match unsafe { libloading::Library::new("libepoxy.so.0") } {
-                Ok(lib) => lib,
-                Err(e) => {
-                    eprintln!("Failed to load libepoxy.so.0: {e}");
-                    return;
-                }
-            };
+            let mut gl_libs = Vec::new();
+            let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }.ok();
+            let gl_lib = unsafe { libloading::Library::new("libGL.so.1") }.ok();
+
+            type GetProcAddrFn =
+                unsafe extern "C" fn(*const std::ffi::c_char) -> *const std::ffi::c_void;
+
+            let egl_get_proc: Option<GetProcAddrFn> = egl_lib.as_ref().and_then(|lib| unsafe {
+                lib.get::<GetProcAddrFn>(b"eglGetProcAddress\0")
+                    .ok()
+                    .map(|s| *s)
+            });
+            let glx_get_proc: Option<GetProcAddrFn> = gl_lib.as_ref().and_then(|lib| unsafe {
+                lib.get::<GetProcAddrFn>(b"glXGetProcAddress\0")
+                    .ok()
+                    .map(|s| *s)
+            });
 
             let gl = unsafe {
                 glow::Context::from_loader_function(|name| {
-                    if let Ok(c_name) = std::ffi::CString::new(name) {
-                        if let Ok(epoxy_get_addr) = lib
-                            .get::<unsafe extern "C" fn(
-                            *const std::ffi::c_char,
-                        )
-                            -> *const std::ffi::c_void>(
-                            b"epoxy_get_proc_addr\0"
-                        ) {
-                            let sym = epoxy_get_addr(c_name.as_ptr());
-                            if !sym.is_null() {
-                                return sym;
-                            }
+                    let Ok(c_name) = std::ffi::CString::new(name) else {
+                        return std::ptr::null();
+                    };
+                    if let Some(get_proc) = egl_get_proc {
+                        let ptr = get_proc(c_name.as_ptr());
+                        if !ptr.is_null() {
+                            return ptr;
                         }
+                    }
+                    if let Some(get_proc) = glx_get_proc {
+                        let ptr = get_proc(c_name.as_ptr());
+                        if !ptr.is_null() {
+                            return ptr;
+                        }
+                    }
+                    if let Some(lib) = gl_lib.as_ref() {
                         if let Ok(sym) =
-                            lib.get::<*const std::ffi::c_void>(c_name.as_bytes_with_nul())
+                            lib.get::<unsafe extern "C" fn()>(c_name.as_bytes_with_nul())
                         {
-                            return *sym;
+                            return *sym as *const std::ffi::c_void;
                         }
                     }
                     std::ptr::null()
                 })
             };
 
+            if let Some(lib) = egl_lib {
+                gl_libs.push(lib);
+            }
+            if let Some(lib) = gl_lib {
+                gl_libs.push(lib);
+            }
+
             match unsafe { GpuRenderer::new(gl) } {
                 Ok(renderer) => {
                     gpu_state.borrow_mut().replace(GpuState {
                         renderer,
-                        _epoxy_lib: lib,
+                        _gl_libs: gl_libs,
                     });
                 }
                 Err(e) => {
