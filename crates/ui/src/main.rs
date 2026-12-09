@@ -3,8 +3,8 @@ use brainstorm_renderer::world_to_camera_relative;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Button, DrawingArea, GestureDrag, GestureStylus, HeaderBar,
-    Label,
+    Application, ApplicationWindow, Button, DrawingArea, EventControllerMotion, GestureDrag,
+    GestureStylus, HeaderBar, Label,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -137,12 +137,21 @@ fn build_ui(app: &Application) {
 
     // Stylus Gesture
     let stylus = GestureStylus::new();
+    // Hide cursor while stylus is hovering or drawing; restore when mouse/touchpad moves
+    {
+        let drawing_area_prox = drawing_area.clone();
+        stylus.connect_proximity(move |_gesture, _x, _y| {
+            drawing_area_prox.set_cursor_from_name(Some("none"));
+        });
+    }
+
     {
         let canvas_state = Rc::clone(&canvas_state);
         let drawing_area = drawing_area.clone();
         let status_label = status_label.clone();
 
         stylus.connect_down(move |gesture, x, y| {
+            drawing_area.set_cursor_from_name(Some("none"));
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
             let xtilt = gesture.axis(gdk::AxisUse::Xtilt).unwrap_or(0.0);
             let ytilt = gesture.axis(gdk::AxisUse::Ytilt).unwrap_or(0.0);
@@ -321,6 +330,29 @@ fn build_ui(app: &Application) {
     }
 
     drawing_area.add_controller(drag);
+
+    // Restore visible cursor when moving with Mouse or Touchpad, or leaving the canvas
+    let motion = EventControllerMotion::new();
+    {
+        let drawing_area_motion = drawing_area.clone();
+        motion.connect_motion(move |controller, _x, _y| {
+            if let Some(device) = controller.current_event_device() {
+                if matches!(
+                    device.source(),
+                    gdk::InputSource::Mouse | gdk::InputSource::Touchpad
+                ) {
+                    drawing_area_motion.set_cursor_from_name(None);
+                }
+            }
+        });
+    }
+    {
+        let drawing_area_leave = drawing_area.clone();
+        motion.connect_leave(move |_controller| {
+            drawing_area_leave.set_cursor_from_name(None);
+        });
+    }
+    drawing_area.add_controller(motion);
 
     window.present();
 }
