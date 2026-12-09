@@ -1,3 +1,5 @@
+pub mod storage;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldPoint {
     pub x: f64,
@@ -350,6 +352,52 @@ impl CanvasState {
         self.active_count
     }
 
+    pub fn from_loaded(strokes: Vec<Stroke>, camera: Camera) -> Self {
+        let mut max_id = 0_u64;
+        let mut slots = Vec::with_capacity(strokes.len());
+        let mut entries = Vec::with_capacity(strokes.len());
+
+        for (slot, stroke) in strokes.into_iter().enumerate() {
+            max_id = max_id.max(stroke.id);
+            entries.push(Self::rtree_entry_for_stroke(&stroke, slot));
+            slots.push(Some(stroke));
+        }
+
+        let active_count = slots.len();
+        let next_id = max_id.saturating_add(1);
+        let rtree = rstar::RTree::bulk_load(entries);
+
+        Self {
+            strokes: slots,
+            rtree,
+            active_count,
+            next_id,
+            active_stroke: None,
+            camera,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_erase: None,
+        }
+    }
+
+    fn rtree_entry_for_stroke(stroke: &Stroke, slot: usize) -> StrokeRTreeEntry {
+        let bounds = stroke.bounds.unwrap_or(BBox {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+        });
+        let margin = stroke.base_width * 2.0;
+        let min = [bounds.min_x - margin, bounds.min_y - margin];
+        let max = [bounds.max_x + margin, bounds.max_y + margin];
+        StrokeRTreeEntry {
+            id: stroke.id,
+            slot,
+            min,
+            max,
+        }
+    }
+
     pub fn strokes_iter(&self) -> impl Iterator<Item = &Stroke> {
         self.strokes.iter().flatten()
     }
@@ -367,28 +415,21 @@ impl CanvasState {
         let id = stroke.id;
         self.next_id = self.next_id.max(id + 1);
 
-        let bounds = stroke.bounds.unwrap_or(BBox {
-            min_x: 0.0,
-            min_y: 0.0,
-            max_x: 0.0,
-            max_y: 0.0,
-        });
-        let margin = stroke.base_width * 2.0;
-        let min = [bounds.min_x - margin, bounds.min_y - margin];
-        let max = [bounds.max_x + margin, bounds.max_y + margin];
-
         // Find empty slot or push
         let slot = if let Some(idx) = self.strokes.iter().position(|s| s.is_none()) {
+            let entry = Self::rtree_entry_for_stroke(&stroke, idx);
             self.strokes[idx] = Some(stroke);
+            self.rtree.insert(entry);
             idx
         } else {
             let idx = self.strokes.len();
+            let entry = Self::rtree_entry_for_stroke(&stroke, idx);
             self.strokes.push(Some(stroke));
+            self.rtree.insert(entry);
             idx
         };
 
-        let entry = StrokeRTreeEntry { id, slot, min, max };
-        self.rtree.insert(entry);
+        let _ = slot;
         self.active_count += 1;
     }
 

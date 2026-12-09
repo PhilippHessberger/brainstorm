@@ -1,19 +1,20 @@
 use brainstorm_core::{Camera, CanvasState, StrokeColor};
 use brainstorm_renderer::gpu::GpuRenderer;
 use brainstorm_renderer::RenderConfig;
-use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Application, ApplicationWindow, Button, CheckButton, CssProvider, EventControllerKey,
-    EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, Frame, GLArea,
-    GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation, Separator, SpinButton,
-    ToggleButton,
+    gdk, gio, glib, Application, ApplicationWindow, Button, CheckButton, CssProvider,
+    EventControllerKey, EventControllerMotion, EventControllerScroll, EventControllerScrollFlags,
+    Frame, GLArea, GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation,
+    Separator, SpinButton, ToggleButton,
 };
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
 
 const APP_ID: &str = "com.github.phil.brainstorm";
+const DEFAULT_WINDOW_TITLE: &str = "Brainstorm – GPU Infinite Canvas";
 const ERASER_SCREEN_RADIUS: f64 = 14.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +162,44 @@ fn format_zoom(zoom: f64) -> String {
     }
 }
 
+fn update_window_title(window: &ApplicationWindow, path: Option<&Path>) {
+    if let Some(filename) = path.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        window.set_title(Some(&format!("Brainstorm – {filename}")));
+    } else {
+        window.set_title(Some(DEFAULT_WINDOW_TITLE));
+    }
+}
+
+fn ensure_brainstorm_extension(path: PathBuf) -> PathBuf {
+    let has_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("brainstorm"));
+    if has_ext {
+        path
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".brainstorm");
+        PathBuf::from(os)
+    }
+}
+
+fn build_brainstorm_file_dialog(title: &str) -> gtk4::FileDialog {
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some("Brainstorm Boards (*.brainstorm)"));
+    filter.add_pattern("*.brainstorm");
+
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+
+    gtk4::FileDialog::builder()
+        .title(title)
+        .filters(&filters)
+        .default_filter(&filter)
+        .modal(true)
+        .build()
+}
+
 fn main() {
     let app = Application::builder().application_id(APP_ID).build();
 
@@ -185,10 +224,11 @@ fn build_ui(app: &Application) {
 
     let render_config = Rc::new(RefCell::new(RenderConfig::default()));
     let overview_camera = Rc::new(RefCell::new(Camera::default()));
+    let current_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
 
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Brainstorm – GPU Infinite Canvas")
+        .title(DEFAULT_WINDOW_TITLE)
         .default_width(1100)
         .default_height(750)
         .build();
@@ -300,7 +340,7 @@ fn build_ui(app: &Application) {
     history_box.append(&redo_btn);
     header_bar.pack_start(&history_box);
 
-    // HeaderBar right: Clear, Reset View, Debug
+    // HeaderBar right: Clear, Reset View, Debug, Save, Open
     let clear_button = Button::with_label("Clear");
     header_bar.pack_end(&clear_button);
 
@@ -310,6 +350,17 @@ fn build_ui(app: &Application) {
     let debug_toggle = ToggleButton::with_label("Debug");
     debug_toggle.set_active(false);
     header_bar.pack_end(&debug_toggle);
+
+    let sep_end = Separator::new(Orientation::Vertical);
+    header_bar.pack_end(&sep_end);
+
+    let save_button = Button::with_label("Save");
+    save_button.set_tooltip_text(Some("Speichern (Strg+S), Strg+Shift+S für Speichern unter"));
+    header_bar.pack_end(&save_button);
+
+    let open_button = Button::with_label("Open");
+    open_button.set_tooltip_text(Some("Board öffnen (Strg+O)"));
+    header_bar.pack_end(&open_button);
 
     // Root layout: main_box (canvas + debug panel) above compact status bar
     let root_box = gtk4::Box::new(Orientation::Vertical, 0);
@@ -907,6 +958,161 @@ fn build_ui(app: &Application) {
         })
     };
 
+    let save_to_path = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let current_file = Rc::clone(&current_file);
+        let window = window.clone();
+        let status_label = status_label.clone();
+        Rc::new(move |path: PathBuf| {
+            let state = canvas_state.borrow();
+            let res = brainstorm_core::storage::save_board(&path, &state);
+            let zoom = state.camera.zoom;
+            let stroke_count = state.stroke_count();
+            drop(state);
+
+            match res {
+                Ok(()) => {
+                    *current_file.borrow_mut() = Some(path.clone());
+                    update_window_title(&window, Some(&path));
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
+                    status_label.set_text(&format!(
+                        "Gespeichert: {name} | Zoom: {} | Strokes: {stroke_count}",
+                        format_zoom(zoom)
+                    ));
+                }
+                Err(err) => {
+                    status_label.set_text(&format!("Fehler beim Speichern: {err}"));
+                }
+            }
+        })
+    };
+
+    let perform_save_as = {
+        let current_file = Rc::clone(&current_file);
+        let window = window.clone();
+        let status_label = status_label.clone();
+        let save_to_path = Rc::clone(&save_to_path);
+        Rc::new(move || {
+            let dialog = build_brainstorm_file_dialog("Board speichern unter");
+            if let Some(ref existing) = *current_file.borrow() {
+                dialog.set_initial_file(Some(&gio::File::for_path(existing)));
+            } else {
+                dialog.set_initial_name(Some("untitled.brainstorm"));
+            }
+
+            let status_label = status_label.clone();
+            let save_to_path = Rc::clone(&save_to_path);
+            dialog.save(
+                Some(&window),
+                gio::Cancellable::NONE,
+                move |res| match res {
+                    Ok(file) => {
+                        if let Some(path) = file.path() {
+                            save_to_path(ensure_brainstorm_extension(path));
+                        } else {
+                            status_label.set_text(
+                                "Fehler beim Speichern: Ausgewählter Pfad ist nicht lokal",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if !err.matches(gtk4::DialogError::Dismissed) {
+                            status_label.set_text(&format!("Fehler beim Speichern: {err}"));
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    let perform_save = {
+        let current_file = Rc::clone(&current_file);
+        let save_to_path = Rc::clone(&save_to_path);
+        let perform_save_as = Rc::clone(&perform_save_as);
+        Rc::new(move || {
+            let existing = current_file.borrow().clone();
+            if let Some(path) = existing {
+                save_to_path(path);
+            } else {
+                perform_save_as();
+            }
+        })
+    };
+
+    let perform_open = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let current_file = Rc::clone(&current_file);
+        let window = window.clone();
+        let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let status_label = status_label.clone();
+        Rc::new(move || {
+            let dialog = build_brainstorm_file_dialog("Board öffnen");
+            if let Some(ref existing) = *current_file.borrow() {
+                dialog.set_initial_file(Some(&gio::File::for_path(existing)));
+            }
+
+            let canvas_state = Rc::clone(&canvas_state);
+            let current_file = Rc::clone(&current_file);
+            let window_cb = window.clone();
+            let queue_both = Rc::clone(&queue_both);
+            let sync_history_buttons = Rc::clone(&sync_history_buttons);
+            let status_label = status_label.clone();
+            dialog.open(
+                Some(&window),
+                gio::Cancellable::NONE,
+                move |res| match res {
+                    Ok(file) => {
+                        let Some(path) = file.path() else {
+                            status_label
+                                .set_text("Fehler beim Öffnen: Ausgewählter Pfad ist nicht lokal");
+                            return;
+                        };
+                        match brainstorm_core::storage::load_board(&path) {
+                            Ok(loaded) => {
+                                let zoom = loaded.camera.zoom;
+                                let stroke_count = loaded.stroke_count();
+                                *canvas_state.borrow_mut() = loaded;
+                                *current_file.borrow_mut() = Some(path.clone());
+                                update_window_title(&window_cb, Some(&path));
+                                sync_history_buttons();
+                                let name =
+                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
+                                status_label.set_text(&format!(
+                                    "Geladen: {name} | Zoom: {} | Strokes: {stroke_count}",
+                                    format_zoom(zoom)
+                                ));
+                                queue_both();
+                            }
+                            Err(err) => {
+                                status_label.set_text(&format!("Fehler beim Öffnen: {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !err.matches(gtk4::DialogError::Dismissed) {
+                            status_label.set_text(&format!("Fehler beim Öffnen: {err}"));
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    {
+        let perform_save = Rc::clone(&perform_save);
+        save_button.connect_clicked(move |_| {
+            perform_save();
+        });
+    }
+
+    {
+        let perform_open = Rc::clone(&perform_open);
+        open_button.connect_clicked(move |_| {
+            perform_open();
+        });
+    }
+
     let perform_undo = {
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
@@ -1499,6 +1705,9 @@ fn build_ui(app: &Application) {
         let space_held = Rc::clone(&space_held);
         let perform_undo = Rc::clone(&perform_undo);
         let perform_redo = Rc::clone(&perform_redo);
+        let perform_save = Rc::clone(&perform_save);
+        let perform_save_as = Rc::clone(&perform_save_as);
+        let perform_open = Rc::clone(&perform_open);
         let pen_btn = pen_btn.clone();
         let eraser_btn = eraser_btn.clone();
         let color_btns = color_btns.clone();
@@ -1508,6 +1717,18 @@ fn build_ui(app: &Application) {
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
 
             if ctrl {
+                if (keyval == gdk::Key::s || keyval == gdk::Key::S) && !shift {
+                    perform_save();
+                    return glib::Propagation::Stop;
+                }
+                if (keyval == gdk::Key::s || keyval == gdk::Key::S) && shift {
+                    perform_save_as();
+                    return glib::Propagation::Stop;
+                }
+                if (keyval == gdk::Key::o || keyval == gdk::Key::O) && !shift {
+                    perform_open();
+                    return glib::Propagation::Stop;
+                }
                 if (keyval == gdk::Key::z || keyval == gdk::Key::Z) && !shift {
                     perform_undo();
                     return glib::Propagation::Stop;

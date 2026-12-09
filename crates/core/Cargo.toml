@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 rstar = { workspace = true }
+rusqlite = { workspace = true }
 
