@@ -294,6 +294,7 @@ impl GpuRenderer {
             state,
             None,
             None,
+            None,
             &RenderConfig::default(),
             logical_w,
             logical_h,
@@ -307,6 +308,7 @@ impl GpuRenderer {
         state: &CanvasState,
         camera_override: Option<&Camera>,
         highlight_viewport: Option<BBox>,
+        lod_reference: Option<(&Camera, BBox)>,
         config: &RenderConfig,
         logical_w: f64,
         logical_h: f64,
@@ -392,44 +394,57 @@ impl GpuRenderer {
 
                 stats.strokes_total += 1;
 
-                let min_segment_px = match min_seg_px_override {
-                    Some(val) => {
-                        stats.strokes_full += 1;
-                        val
+                let lod_res = if let Some((ref_cam, ref_viewport)) = lod_reference {
+                    classify_stroke_lod_with_config(stroke, ref_cam, &ref_viewport, config)
+                } else {
+                    match min_seg_px_override {
+                        Some(val) => StrokeLod::Full {
+                            min_segment_px: val,
+                        },
+                        None => {
+                            classify_stroke_lod_with_config(stroke, camera, &viewport_world, config)
+                        }
                     }
-                    None => match classify_stroke_lod_with_config(
-                        stroke,
-                        camera,
-                        &viewport_world,
-                        config,
-                    ) {
-                        StrokeLod::Culled => {
-                            stats.strokes_culled += 1;
+                };
+
+                match lod_res {
+                    StrokeLod::Culled => {
+                        stats.strokes_culled += 1;
+                        if lod_reference.is_none() {
                             return;
                         }
-                        StrokeLod::DotHint => {
-                            stats.strokes_dot_hint += 1;
-                            let pt = stroke.points[0];
-                            let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
-                            let color = if config.color_by_lod {
-                                [0.15, 0.45, 0.95, 0.85]
-                            } else {
-                                [0.25, 0.45, 0.75, 0.55]
-                            };
-                            self.instances.push(CapsuleInstance {
-                                p0: [sx as f32, sy as f32],
-                                p1: [sx as f32, sy as f32],
-                                r0: 1.8,
-                                r1: 1.8,
-                                color,
-                            });
+                    }
+                    StrokeLod::DotHint => {
+                        stats.strokes_dot_hint += 1;
+                        let pt = stroke.points[0];
+                        let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
+                        let color = if config.color_by_lod || lod_reference.is_some() {
+                            [0.15, 0.45, 0.95, 0.85]
+                        } else {
+                            [0.25, 0.45, 0.75, 0.55]
+                        };
+                        self.instances.push(CapsuleInstance {
+                            p0: [sx as f32, sy as f32],
+                            p1: [sx as f32, sy as f32],
+                            r0: 1.8,
+                            r1: 1.8,
+                            color,
+                        });
+                        if lod_reference.is_none() {
                             return;
                         }
-                        StrokeLod::Full { min_segment_px } => {
-                            stats.strokes_full += 1;
-                            min_segment_px
-                        }
-                    },
+                    }
+                    StrokeLod::Full { .. } => {
+                        stats.strokes_full += 1;
+                    }
+                }
+
+                let is_culled_in_ref =
+                    matches!(lod_res, StrokeLod::Culled) && lod_reference.is_some();
+                let _ = is_culled_in_ref;
+                let min_segment_px = match lod_res {
+                    StrokeLod::Full { min_segment_px } => min_segment_px,
+                    _ => 0.0,
                 };
 
                 let mut last_screen_pt: Option<(f64, f64)> = None;

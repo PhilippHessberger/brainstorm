@@ -300,10 +300,12 @@ fn build_ui(app: &Application) {
                 let main_viewport_world = state.camera.visible_world_bounds(main_vw, main_vh);
 
                 if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
+                    let main_cam = state.camera;
                     gpu.renderer.render_with_options(
                         &state,
                         Some(&overview_camera.borrow()),
                         Some(main_viewport_world),
+                        Some((&main_cam, main_viewport_world)),
                         &render_config.borrow(),
                         vw,
                         vh,
@@ -523,6 +525,7 @@ fn build_ui(app: &Application) {
                 if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
                     let stats = gpu.renderer.render_with_options(
                         &canvas_state.borrow(),
+                        None,
                         None,
                         None,
                         &render_config.borrow(),
