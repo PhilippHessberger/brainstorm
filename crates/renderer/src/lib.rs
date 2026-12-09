@@ -1,4 +1,5 @@
 pub mod gpu;
+pub mod media;
 
 use brainstorm_core::{BBox, Camera, Stroke, WorldPoint};
 

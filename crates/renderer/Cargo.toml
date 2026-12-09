@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 brainstorm-core = { path = "../core" }
 glow = { workspace = true }
+image = { workspace = true }

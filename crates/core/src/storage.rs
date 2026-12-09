@@ -1,5 +1,8 @@
-use crate::{BBox, Camera, CanvasState, Stroke, StrokeColor, WorldPoint};
+use crate::{
+    BBox, Camera, CanvasState, MediaAsset, MediaItem, MediaKind, Stroke, StrokeColor, WorldPoint,
+};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 
 const SCHEMA_VERSION: &str = "1";
@@ -21,6 +24,21 @@ CREATE TABLE IF NOT EXISTS strokes (
     max_x REAL NOT NULL,
     max_y REAL NOT NULL,
     points BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_assets (
+    id INTEGER PRIMARY KEY,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_items (
+    id INTEGER PRIMARY KEY,
+    asset_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    page_index INTEGER NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    width REAL NOT NULL,
+    height REAL NOT NULL
 );
 ";
 
@@ -141,10 +159,87 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
         }
     }
 
+    tx.execute("DELETE FROM media_items", [])
+        .map_err(|e| format!("Leeren der Tabelle 'media_items' fehlgeschlagen: {e}"))?;
+    tx.execute("DELETE FROM media_assets", [])
+        .map_err(|e| format!("Leeren der Tabelle 'media_assets' fehlgeschlagen: {e}"))?;
+
+    let referenced_asset_ids: HashSet<u64> =
+        state.media_items().iter().map(|m| m.asset_id).collect();
+    let mut assets: Vec<&MediaAsset> = state
+        .media_assets()
+        .iter()
+        .filter(|a| referenced_asset_ids.contains(&a.id))
+        .collect();
+    assets.sort_unstable_by_key(|a| a.id);
+
+    {
+        let mut insert_asset = tx
+            .prepare_cached("INSERT INTO media_assets (id, mime, data) VALUES (?1, ?2, ?3)")
+            .map_err(|e| format!("MediaAsset-Insert-Statement fehlgeschlagen: {e}"))?;
+
+        for asset in assets {
+            let id_i64 = i64::try_from(asset.id)
+                .map_err(|_| format!("MediaAsset-ID {} überschreitet i64-Bereich", asset.id))?;
+            insert_asset
+                .execute(params![id_i64, asset.mime.as_str(), asset.data.as_slice()])
+                .map_err(|e| format!("Einfügen von MediaAsset {} fehlgeschlagen: {e}", asset.id))?;
+        }
+    }
+
+    let mut media_items: Vec<&MediaItem> = state.media_items().iter().collect();
+    media_items.sort_unstable_by_key(|m| m.id);
+
+    {
+        let mut insert_item = tx
+            .prepare_cached(
+                "INSERT INTO media_items (
+                    id, asset_id, kind, page_index, x, y, width, height
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|e| format!("MediaItem-Insert-Statement fehlgeschlagen: {e}"))?;
+
+        for item in media_items {
+            let id_i64 = i64::try_from(item.id)
+                .map_err(|_| format!("MediaItem-ID {} überschreitet i64-Bereich", item.id))?;
+            let asset_id_i64 = i64::try_from(item.asset_id).map_err(|_| {
+                format!("MediaAsset-ID {} überschreitet i64-Bereich", item.asset_id)
+            })?;
+            let (kind_str, page_index_i64) = match item.kind {
+                MediaKind::Image => ("image", 0_i64),
+                MediaKind::PdfPage { page_index } => ("pdf_page", i64::from(page_index)),
+            };
+            insert_item
+                .execute(params![
+                    id_i64,
+                    asset_id_i64,
+                    kind_str,
+                    page_index_i64,
+                    item.x,
+                    item.y,
+                    item.width,
+                    item.height,
+                ])
+                .map_err(|e| format!("Einfügen von MediaItem {} fehlgeschlagen: {e}", item.id))?;
+        }
+    }
+
     tx.commit()
         .map_err(|e| format!("Commit der Speicher-Transaktion fehlgeschlagen: {e}"))?;
 
     Ok(())
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, String> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?1",
+            [table_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Schema-Prüfung für '{table_name}' fehlgeschlagen: {e}"))?;
+    Ok(found.is_some())
 }
 
 fn read_meta_f64(conn: &Connection, key: &str) -> Option<f64> {
@@ -246,7 +341,114 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
         loaded_strokes.push(stroke);
     }
 
-    Ok(CanvasState::from_loaded(loaded_strokes, camera))
+    let (loaded_assets, loaded_items) =
+        if table_exists(&conn, "media_assets")? && table_exists(&conn, "media_items")? {
+            let mut asset_stmt = conn
+                .prepare("SELECT id, mime, data FROM media_assets ORDER BY id ASC")
+                .map_err(|e| format!("Abfrage der media_assets-Tabelle fehlgeschlagen: {e}"))?;
+            let mut asset_rows = asset_stmt
+                .query([])
+                .map_err(|e| format!("Lesen der media_assets-Tabelle fehlgeschlagen: {e}"))?;
+
+            let mut assets = Vec::new();
+            while let Some(row) = asset_rows
+                .next()
+                .map_err(|e| format!("Fehler beim Iterieren der MediaAssets: {e}"))?
+            {
+                let id_i64: i64 = row
+                    .get(0)
+                    .map_err(|e| format!("Ungültige MediaAsset-ID: {e}"))?;
+                let id = u64::try_from(id_i64)
+                    .map_err(|_| format!("Negative MediaAsset-ID in Datenbank: {id_i64}"))?;
+                let mime: String = row
+                    .get(1)
+                    .map_err(|e| format!("Ungültiger MIME-Typ für MediaAsset {id}: {e}"))?;
+                let data: Vec<u8> = row
+                    .get(2)
+                    .map_err(|e| format!("Ungültige Daten für MediaAsset {id}: {e}"))?;
+                assets.push(MediaAsset { id, mime, data });
+            }
+
+            let mut item_stmt = conn
+                .prepare(
+                    "SELECT id, asset_id, kind, page_index, x, y, width, height
+                     FROM media_items ORDER BY id ASC",
+                )
+                .map_err(|e| format!("Abfrage der media_items-Tabelle fehlgeschlagen: {e}"))?;
+            let mut item_rows = item_stmt
+                .query([])
+                .map_err(|e| format!("Lesen der media_items-Tabelle fehlgeschlagen: {e}"))?;
+
+            let mut items = Vec::new();
+            while let Some(row) = item_rows
+                .next()
+                .map_err(|e| format!("Fehler beim Iterieren der MediaItems: {e}"))?
+            {
+                let id_i64: i64 = row
+                    .get(0)
+                    .map_err(|e| format!("Ungültige MediaItem-ID: {e}"))?;
+                let id = u64::try_from(id_i64)
+                    .map_err(|_| format!("Negative MediaItem-ID in Datenbank: {id_i64}"))?;
+                let asset_id_i64: i64 = row
+                    .get(1)
+                    .map_err(|e| format!("Ungültige asset_id für MediaItem {id}: {e}"))?;
+                let asset_id = u64::try_from(asset_id_i64)
+                    .map_err(|_| format!("Negative asset_id für MediaItem {id}: {asset_id_i64}"))?;
+                let kind_str: String = row
+                    .get(2)
+                    .map_err(|e| format!("Ungültiger Media-Typ für MediaItem {id}: {e}"))?;
+                let page_index_i64: i64 = row
+                    .get(3)
+                    .map_err(|e| format!("Ungültiger page_index für MediaItem {id}: {e}"))?;
+                let kind = match kind_str.as_str() {
+                    "image" => MediaKind::Image,
+                    "pdf_page" => {
+                        let page_index = u32::try_from(page_index_i64).map_err(|_| {
+                            format!("Ungültiger page_index {page_index_i64} für MediaItem {id}")
+                        })?;
+                        MediaKind::PdfPage { page_index }
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unbekannter Media-Typ '{other}' für MediaItem {id}"
+                        ));
+                    }
+                };
+                let x: f64 = row
+                    .get(4)
+                    .map_err(|e| format!("Ungültige x-Position für MediaItem {id}: {e}"))?;
+                let y: f64 = row
+                    .get(5)
+                    .map_err(|e| format!("Ungültige y-Position für MediaItem {id}: {e}"))?;
+                let width: f64 = row
+                    .get(6)
+                    .map_err(|e| format!("Ungültige Breite für MediaItem {id}: {e}"))?;
+                let height: f64 = row
+                    .get(7)
+                    .map_err(|e| format!("Ungültige Höhe für MediaItem {id}: {e}"))?;
+
+                items.push(MediaItem {
+                    id,
+                    asset_id,
+                    kind,
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+
+            (assets, items)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    Ok(CanvasState::from_loaded_with_media(
+        loaded_strokes,
+        loaded_assets,
+        loaded_items,
+        camera,
+    ))
 }
 
 #[cfg(test)]
@@ -394,5 +596,156 @@ mod tests {
         let mut stroke = Stroke::new(2.0);
         let invalid = vec![0_u8; 19];
         assert!(decode_points(&invalid, &mut stroke).is_err());
+    }
+
+    #[test]
+    fn test_save_and_load_with_media() {
+        let path = temp_board_path("with_media");
+        cleanup_sqlite_files(&path);
+
+        let mut state = CanvasState::new();
+        state.camera = Camera::new(WorldPoint::new(150.0, 250.0), 1.5);
+
+        // Add strokes
+        state.begin_stroke_colored(3.0, StrokeColor::ORANGE, WorldPoint::new(10.0, 20.0), 0.6);
+        state.append_point(WorldPoint::new(120.0, 45.0), 0.9);
+        state.end_stroke();
+
+        // Add an image asset + item
+        let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 42, 99];
+        let img_asset_id = state.add_media_asset("image/png".to_string(), png_bytes.clone());
+        state.add_media_items_with_undo(vec![(
+            img_asset_id,
+            MediaKind::Image,
+            -50.0,
+            100.0,
+            640.0,
+            480.0,
+        )]);
+
+        // Add a 2-page PDF asset + 2 MediaItems
+        let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF".to_vec();
+        let pdf_asset_id = state.add_media_asset("application/pdf".to_string(), pdf_bytes.clone());
+        state.add_media_items_with_undo(vec![
+            (
+                pdf_asset_id,
+                MediaKind::PdfPage { page_index: 1 },
+                700.0,
+                0.0,
+                595.0,
+                842.0,
+            ),
+            (
+                pdf_asset_id,
+                MediaKind::PdfPage { page_index: 2 },
+                700.0,
+                862.0,
+                595.0,
+                842.0,
+            ),
+        ]);
+
+        // Also add an unreferenced asset (e.g. from an undone insert) to verify only referenced assets are persisted
+        let _unreferenced_id =
+            state.add_media_asset("image/jpeg".to_string(), vec![0xFF, 0xD8, 0xFF]);
+
+        save_board(&path, &state).expect("save_board with media should succeed");
+        let loaded = load_board(&path).expect("load_board with media should succeed");
+
+        assert_eq!(loaded.stroke_count(), 1);
+        let loaded_stroke = loaded.strokes_iter().next().unwrap();
+        assert_eq!(loaded_stroke.color, StrokeColor::ORANGE);
+        assert_eq!(loaded_stroke.points.len(), 2);
+
+        assert_eq!(loaded.media_assets().len(), 2);
+        let got_img_asset = loaded.media_asset(img_asset_id).unwrap();
+        assert_eq!(got_img_asset.mime, "image/png");
+        assert_eq!(got_img_asset.data, png_bytes);
+
+        let got_pdf_asset = loaded.media_asset(pdf_asset_id).unwrap();
+        assert_eq!(got_pdf_asset.mime, "application/pdf");
+        assert_eq!(got_pdf_asset.data, pdf_bytes);
+
+        assert_eq!(loaded.media_items().len(), 3);
+        assert_eq!(
+            loaded.media_items()[0],
+            MediaItem {
+                id: 1,
+                asset_id: img_asset_id,
+                kind: MediaKind::Image,
+                x: -50.0,
+                y: 100.0,
+                width: 640.0,
+                height: 480.0,
+            }
+        );
+        assert_eq!(
+            loaded.media_items()[1],
+            MediaItem {
+                id: 2,
+                asset_id: pdf_asset_id,
+                kind: MediaKind::PdfPage { page_index: 1 },
+                x: 700.0,
+                y: 0.0,
+                width: 595.0,
+                height: 842.0,
+            }
+        );
+        assert_eq!(
+            loaded.media_items()[2],
+            MediaItem {
+                id: 3,
+                asset_id: pdf_asset_id,
+                kind: MediaKind::PdfPage { page_index: 2 },
+                x: 700.0,
+                y: 862.0,
+                width: 595.0,
+                height: 842.0,
+            }
+        );
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_load_legacy_without_media_tables() {
+        let path = temp_board_path("legacy_no_media");
+        cleanup_sqlite_files(&path);
+
+        // Create a legacy v1 SQLite database containing only `meta` and `strokes`
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE strokes (
+                    id INTEGER PRIMARY KEY,
+                    base_width REAL NOT NULL,
+                    color_r REAL NOT NULL,
+                    color_g REAL NOT NULL,
+                    color_b REAL NOT NULL,
+                    min_x REAL NOT NULL,
+                    min_y REAL NOT NULL,
+                    max_x REAL NOT NULL,
+                    max_y REAL NOT NULL,
+                    points BLOB NOT NULL
+                );
+                INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                INSERT INTO meta (key, value) VALUES ('camera_x', '10');
+                INSERT INTO meta (key, value) VALUES ('camera_y', '20');
+                INSERT INTO meta (key, value) VALUES ('camera_zoom', '2');
+                ",
+            )
+            .unwrap();
+        }
+
+        let loaded = load_board(&path).expect("legacy board without media tables should load");
+        assert_eq!(loaded.camera.center, WorldPoint::new(10.0, 20.0));
+        assert_eq!(loaded.camera.zoom, 2.0);
+        assert_eq!(loaded.stroke_count(), 0);
+        assert!(loaded.media_assets().is_empty());
+        assert!(loaded.media_items().is_empty());
+
+        cleanup_sqlite_files(&path);
     }
 }

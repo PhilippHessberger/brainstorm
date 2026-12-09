@@ -323,14 +323,53 @@ impl Camera {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    PdfPage { page_index: u32 }, // 1-based page index
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaAsset {
+    pub id: u64,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaItem {
+    pub id: u64,
+    pub asset_id: u64,
+    pub kind: MediaKind,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl MediaItem {
+    pub fn bounds(&self) -> BBox {
+        BBox {
+            min_x: self.x,
+            min_y: self.y,
+            max_x: self.x + self.width,
+            max_y: self.y + self.height,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum UndoAction {
     AddStroke(Stroke),
     EraseStrokes(Vec<Stroke>),
-    Clear(Vec<Stroke>),
+    AddMediaItems(Vec<MediaItem>),
+    Clear {
+        strokes: Vec<Stroke>,
+        media_items: Vec<MediaItem>,
+    },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CanvasState {
     pub strokes: Vec<Option<Stroke>>,
     pub rtree: rstar::RTree<StrokeRTreeEntry>,
@@ -338,9 +377,33 @@ pub struct CanvasState {
     pub next_id: u64,
     pub active_stroke: Option<Stroke>,
     pub camera: Camera,
+    media_assets: Vec<MediaAsset>,
+    media_items: Vec<MediaItem>,
+    next_media_asset_id: u64,
+    next_media_item_id: u64,
     undo_stack: Vec<UndoAction>,
     redo_stack: Vec<UndoAction>,
     pending_erase: Option<Vec<Stroke>>,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            strokes: Vec::new(),
+            rtree: rstar::RTree::new(),
+            active_count: 0,
+            next_id: 0,
+            active_stroke: None,
+            camera: Camera::default(),
+            media_assets: Vec::new(),
+            media_items: Vec::new(),
+            next_media_asset_id: 1,
+            next_media_item_id: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_erase: None,
+        }
+    }
 }
 
 impl CanvasState {
@@ -353,6 +416,15 @@ impl CanvasState {
     }
 
     pub fn from_loaded(strokes: Vec<Stroke>, camera: Camera) -> Self {
+        Self::from_loaded_with_media(strokes, Vec::new(), Vec::new(), camera)
+    }
+
+    pub fn from_loaded_with_media(
+        strokes: Vec<Stroke>,
+        media_assets: Vec<MediaAsset>,
+        media_items: Vec<MediaItem>,
+        camera: Camera,
+    ) -> Self {
         let mut max_id = 0_u64;
         let mut slots = Vec::with_capacity(strokes.len());
         let mut entries = Vec::with_capacity(strokes.len());
@@ -363,8 +435,13 @@ impl CanvasState {
             slots.push(Some(stroke));
         }
 
+        let max_asset_id = media_assets.iter().map(|a| a.id).max().unwrap_or(0);
+        let max_item_id = media_items.iter().map(|m| m.id).max().unwrap_or(0);
+
         let active_count = slots.len();
         let next_id = max_id.saturating_add(1);
+        let next_media_asset_id = max_asset_id.saturating_add(1).max(1);
+        let next_media_item_id = max_item_id.saturating_add(1).max(1);
         let rtree = rstar::RTree::bulk_load(entries);
 
         Self {
@@ -374,10 +451,69 @@ impl CanvasState {
             next_id,
             active_stroke: None,
             camera,
+            media_assets,
+            media_items,
+            next_media_asset_id,
+            next_media_item_id,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_erase: None,
         }
+    }
+
+    pub fn media_items(&self) -> &[MediaItem] {
+        &self.media_items
+    }
+
+    pub fn media_assets(&self) -> &[MediaAsset] {
+        &self.media_assets
+    }
+
+    pub fn media_asset(&self, id: u64) -> Option<&MediaAsset> {
+        self.media_assets.iter().find(|a| a.id == id)
+    }
+
+    pub fn add_media_asset(&mut self, mime: String, data: Vec<u8>) -> u64 {
+        if self.next_media_asset_id == 0 {
+            self.next_media_asset_id = 1;
+        }
+        let id = self.next_media_asset_id;
+        self.next_media_asset_id += 1;
+        self.media_assets.push(MediaAsset { id, mime, data });
+        id
+    }
+
+    pub fn add_media_items_with_undo(
+        &mut self,
+        items: Vec<(u64, MediaKind, f64, f64, f64, f64)>,
+    ) -> Vec<u64> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut created_items = Vec::with_capacity(items.len());
+        let mut created_ids = Vec::with_capacity(items.len());
+        for (asset_id, kind, x, y, width, height) in items {
+            if self.next_media_item_id == 0 {
+                self.next_media_item_id = 1;
+            }
+            let id = self.next_media_item_id;
+            self.next_media_item_id += 1;
+            created_ids.push(id);
+            created_items.push(MediaItem {
+                id,
+                asset_id,
+                kind,
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+        self.media_items.extend(created_items.iter().cloned());
+        self.undo_stack
+            .push(UndoAction::AddMediaItems(created_items));
+        self.redo_stack.clear();
+        created_ids
     }
 
     fn rtree_entry_for_stroke(stroke: &Stroke, slot: usize) -> StrokeRTreeEntry {
@@ -540,13 +676,18 @@ impl CanvasState {
     }
 
     pub fn clear(&mut self) {
-        let cleared: Vec<Stroke> = self.strokes.iter_mut().filter_map(Option::take).collect();
+        let cleared_strokes: Vec<Stroke> =
+            self.strokes.iter_mut().filter_map(Option::take).collect();
+        let cleared_media = std::mem::take(&mut self.media_items);
         self.rtree = rstar::RTree::new();
         self.active_count = 0;
         self.active_stroke = None;
         self.pending_erase = None;
-        if !cleared.is_empty() {
-            self.undo_stack.push(UndoAction::Clear(cleared));
+        if !cleared_strokes.is_empty() || !cleared_media.is_empty() {
+            self.undo_stack.push(UndoAction::Clear {
+                strokes: cleared_strokes,
+                media_items: cleared_media,
+            });
             self.redo_stack.clear();
         }
     }
@@ -557,6 +698,18 @@ impl CanvasState {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    fn remove_media_items(&mut self, items: &[MediaItem]) {
+        self.media_items
+            .retain(|existing| !items.iter().any(|target| target.id == existing.id));
+    }
+
+    fn restore_media_items(&mut self, items: &[MediaItem]) {
+        for item in items {
+            self.next_media_item_id = self.next_media_item_id.max(item.id.saturating_add(1));
+        }
+        self.media_items.extend(items.iter().cloned());
     }
 
     pub fn undo(&mut self) -> bool {
@@ -574,11 +727,22 @@ impl CanvasState {
                 }
                 self.redo_stack.push(UndoAction::EraseStrokes(strokes));
             }
-            UndoAction::Clear(strokes) => {
+            UndoAction::AddMediaItems(items) => {
+                self.remove_media_items(&items);
+                self.redo_stack.push(UndoAction::AddMediaItems(items));
+            }
+            UndoAction::Clear {
+                strokes,
+                media_items,
+            } => {
                 for s in &strokes {
                     self.insert_stroke_with_id(s.clone());
                 }
-                self.redo_stack.push(UndoAction::Clear(strokes));
+                self.restore_media_items(&media_items);
+                self.redo_stack.push(UndoAction::Clear {
+                    strokes,
+                    media_items,
+                });
             }
         }
         true
@@ -599,11 +763,22 @@ impl CanvasState {
                 }
                 self.undo_stack.push(UndoAction::EraseStrokes(strokes));
             }
-            UndoAction::Clear(strokes) => {
+            UndoAction::AddMediaItems(items) => {
+                self.restore_media_items(&items);
+                self.undo_stack.push(UndoAction::AddMediaItems(items));
+            }
+            UndoAction::Clear {
+                strokes,
+                media_items,
+            } => {
                 for s in &strokes {
                     self.remove_stroke(s.id);
                 }
-                self.undo_stack.push(UndoAction::Clear(strokes));
+                self.remove_media_items(&media_items);
+                self.undo_stack.push(UndoAction::Clear {
+                    strokes,
+                    media_items,
+                });
             }
         }
         true
@@ -1050,5 +1225,86 @@ mod tests {
         assert!(state.strokes_iter().any(|s| s.id == ids[1]));
         assert!(state.redo());
         assert_eq!(state.stroke_count(), 0);
+    }
+
+    #[test]
+    fn test_media_items_undo_redo_and_clear() {
+        let mut state = CanvasState::new();
+        let img_asset_id = state.add_media_asset("image/png".to_string(), vec![1, 2, 3, 4]);
+        let pdf_asset_id =
+            state.add_media_asset("application/pdf".to_string(), b"%PDF-1.4".to_vec());
+        assert_eq!(img_asset_id, 1);
+        assert_eq!(pdf_asset_id, 2);
+        assert_eq!(state.media_assets().len(), 2);
+        assert_eq!(state.media_asset(img_asset_id).unwrap().mime, "image/png");
+        assert!(state.media_asset(999).is_none());
+
+        // Insert a single image
+        let img_ids = state.add_media_items_with_undo(vec![(
+            img_asset_id,
+            MediaKind::Image,
+            10.0,
+            20.0,
+            100.0,
+            80.0,
+        )]);
+        assert_eq!(img_ids, vec![1]);
+        assert_eq!(state.media_items().len(), 1);
+        assert_eq!(
+            state.media_items()[0].bounds(),
+            BBox {
+                min_x: 10.0,
+                min_y: 20.0,
+                max_x: 110.0,
+                max_y: 100.0,
+            }
+        );
+
+        // Insert a 2-page PDF as one undoable batch
+        let pdf_ids = state.add_media_items_with_undo(vec![
+            (
+                pdf_asset_id,
+                MediaKind::PdfPage { page_index: 1 },
+                200.0,
+                0.0,
+                595.0,
+                842.0,
+            ),
+            (
+                pdf_asset_id,
+                MediaKind::PdfPage { page_index: 2 },
+                200.0,
+                862.0,
+                595.0,
+                842.0,
+            ),
+        ]);
+        assert_eq!(pdf_ids, vec![2, 3]);
+        assert_eq!(state.media_items().len(), 3);
+
+        // Single undo removes both PDF pages at once
+        assert!(state.undo());
+        assert_eq!(state.media_items().len(), 1);
+        assert_eq!(state.media_items()[0].id, 1);
+
+        // Redo restores both PDF pages
+        assert!(state.redo());
+        assert_eq!(state.media_items().len(), 3);
+        assert_eq!(
+            state.media_items()[1].kind,
+            MediaKind::PdfPage { page_index: 1 }
+        );
+        assert_eq!(
+            state.media_items()[2].kind,
+            MediaKind::PdfPage { page_index: 2 }
+        );
+
+        // Clear removes all media items (and strokes), undo restores them, redo clears again
+        state.clear();
+        assert!(state.media_items().is_empty());
+        assert!(state.undo());
+        assert_eq!(state.media_items().len(), 3);
+        assert!(state.redo());
+        assert!(state.media_items().is_empty());
     }
 }

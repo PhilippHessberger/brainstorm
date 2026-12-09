@@ -1,5 +1,6 @@
-use brainstorm_core::{Camera, CanvasState, StrokeColor};
+use brainstorm_core::{Camera, CanvasState, MediaKind, StrokeColor};
 use brainstorm_renderer::gpu::GpuRenderer;
+use brainstorm_renderer::media::{decode_image_bytes, inspect_pdf};
 use brainstorm_renderer::RenderConfig;
 use gtk4::prelude::*;
 use gtk4::{
@@ -194,6 +195,27 @@ fn build_brainstorm_file_dialog(title: &str) -> gtk4::FileDialog {
 
     gtk4::FileDialog::builder()
         .title(title)
+        .filters(&filters)
+        .default_filter(&filter)
+        .modal(true)
+        .build()
+}
+
+fn build_media_file_dialog() -> gtk4::FileDialog {
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some("PDF & Bilder"));
+    for pat in [
+        "*.pdf", "*.PDF", "*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.webp",
+        "*.WEBP", "*.bmp", "*.BMP", "*.gif", "*.GIF",
+    ] {
+        filter.add_pattern(pat);
+    }
+
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+
+    gtk4::FileDialog::builder()
+        .title("PDF oder Bild einfügen")
         .filters(&filters)
         .default_filter(&filter)
         .modal(true)
@@ -395,6 +417,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let open_button = Button::with_label("Open");
     open_button.set_tooltip_text(Some("Board öffnen (Strg+O)"));
     header_bar.pack_end(&open_button);
+
+    let insert_button = Button::with_label("Insert");
+    insert_button.set_tooltip_text(Some("PDF oder Bild einfügen (Strg+I)"));
+    header_bar.pack_end(&insert_button);
 
     // Root layout: main_box (canvas + debug panel) above compact status bar
     let root_box = gtk4::Box::new(Orientation::Vertical, 0);
@@ -1080,6 +1106,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let gl_area = gl_area.clone();
+        let gpu_state = Rc::clone(&gpu_state);
+        let overview_gl_area_ref = Rc::clone(&overview_gl_area_ref);
+        let overview_gpu_state = Rc::clone(&overview_gpu_state);
         Rc::new(move || {
             let dialog = build_brainstorm_file_dialog("Board öffnen");
             if let Some(ref existing) = *current_file.borrow() {
@@ -1092,6 +1122,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let queue_both = Rc::clone(&queue_both);
             let sync_history_buttons = Rc::clone(&sync_history_buttons);
             let status_label = status_label.clone();
+            let gl_area_open = gl_area.clone();
+            let gpu_state_open = Rc::clone(&gpu_state);
+            let overview_gl_area_ref_open = Rc::clone(&overview_gl_area_ref);
+            let overview_gpu_state_open = Rc::clone(&overview_gpu_state);
             dialog.open(
                 Some(&window),
                 gio::Cancellable::NONE,
@@ -1108,6 +1142,30 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 let stroke_count = loaded.stroke_count();
                                 *canvas_state.borrow_mut() = loaded;
                                 *current_file.borrow_mut() = Some(path.clone());
+                                if gl_area_open.is_realized() {
+                                    gl_area_open.make_current();
+                                    if gl_area_open.error().is_none() {
+                                        if let Some(gpu) = gpu_state_open.borrow_mut().as_mut() {
+                                            unsafe {
+                                                gpu.renderer.clear_textures();
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ref o_area) = *overview_gl_area_ref_open.borrow() {
+                                    if o_area.is_realized() {
+                                        o_area.make_current();
+                                        if o_area.error().is_none() {
+                                            if let Some(gpu) =
+                                                overview_gpu_state_open.borrow_mut().as_mut()
+                                            {
+                                                unsafe {
+                                                    gpu.renderer.clear_textures();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 update_window_title(&window_cb, Some(&path));
                                 sync_history_buttons();
                                 let name =
@@ -1133,6 +1191,155 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
+    let perform_insert = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let window = window.clone();
+        let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let status_label = status_label.clone();
+        Rc::new(move || {
+            let dialog = build_media_file_dialog();
+            let canvas_state = Rc::clone(&canvas_state);
+            let gl_area = gl_area.clone();
+            let queue_both = Rc::clone(&queue_both);
+            let sync_history_buttons = Rc::clone(&sync_history_buttons);
+            let status_label = status_label.clone();
+
+            dialog.open(
+                Some(&window),
+                gio::Cancellable::NONE,
+                move |res| match res {
+                    Ok(file) => {
+                        let Some(path) = file.path() else {
+                            status_label.set_text(
+                                "Fehler beim Einfügen: Ausgewählter Pfad ist nicht lokal",
+                            );
+                            return;
+                        };
+                        let bytes = match std::fs::read(&path) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                status_label.set_text(&format!("Fehler beim Lesen: {err}"));
+                                return;
+                            }
+                        };
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Datei");
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+
+                        let vw = gl_area.width() as f64;
+                        let (center, zoom) = {
+                            let state = canvas_state.borrow();
+                            (state.camera.center, state.camera.zoom)
+                        };
+
+                        match ext.as_str() {
+                            "pdf" => match inspect_pdf(&bytes) {
+                                Ok(info) => {
+                                    let page_w = (vw.max(400.0) * 0.55) / zoom;
+                                    let aspect =
+                                        info.page_height_pts / info.page_width_pts.max(1.0);
+                                    let page_h = page_w * aspect;
+                                    let gap = page_w * 0.04;
+                                    let start_x = center.x - page_w * 0.5;
+                                    let start_y = center.y - page_h * 0.5;
+
+                                    {
+                                        let mut state = canvas_state.borrow_mut();
+                                        let asset_id = state
+                                            .add_media_asset("application/pdf".to_string(), bytes);
+                                        let mut items =
+                                            Vec::with_capacity(info.page_count as usize);
+                                        for p in 1..=info.page_count {
+                                            let y = start_y + (p - 1) as f64 * (page_h + gap);
+                                            items.push((
+                                                asset_id,
+                                                MediaKind::PdfPage { page_index: p },
+                                                start_x,
+                                                y,
+                                                page_w,
+                                                page_h,
+                                            ));
+                                        }
+                                        state.add_media_items_with_undo(items);
+                                    }
+
+                                    sync_history_buttons();
+                                    queue_both();
+                                    status_label.set_text(&format!(
+                                        "PDF eingefügt: {name} ({} Seiten)",
+                                        info.page_count
+                                    ));
+                                }
+                                Err(err) => {
+                                    status_label
+                                        .set_text(&format!("Fehler beim PDF-Import: {err}"));
+                                }
+                            },
+                            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => {
+                                match decode_image_bytes(&bytes) {
+                                    Ok(decoded) => {
+                                        let img_w = (vw.max(400.0) * 0.5) / zoom;
+                                        let img_h = img_w
+                                            * (decoded.height as f64 / decoded.width.max(1) as f64);
+                                        let x = center.x - img_w * 0.5;
+                                        let y = center.y - img_h * 0.5;
+                                        let mime = match ext.as_str() {
+                                            "png" => "image/png",
+                                            "jpg" | "jpeg" => "image/jpeg",
+                                            "webp" => "image/webp",
+                                            "bmp" => "image/bmp",
+                                            "gif" => "image/gif",
+                                            _ => "application/octet-stream",
+                                        };
+
+                                        {
+                                            let mut state = canvas_state.borrow_mut();
+                                            let asset_id =
+                                                state.add_media_asset(mime.to_string(), bytes);
+                                            state.add_media_items_with_undo(vec![(
+                                                asset_id,
+                                                MediaKind::Image,
+                                                x,
+                                                y,
+                                                img_w,
+                                                img_h,
+                                            )]);
+                                        }
+
+                                        sync_history_buttons();
+                                        queue_both();
+                                        status_label.set_text(&format!(
+                                            "Bild eingefügt: {name} ({}x{})",
+                                            decoded.width, decoded.height
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        status_label
+                                            .set_text(&format!("Fehler beim Bild-Import: {err}"));
+                                    }
+                                }
+                            }
+                            _ => {
+                                status_label
+                                    .set_text(&format!("Nicht unterstütztes Dateiformat: {name}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !err.matches(gtk4::DialogError::Dismissed) {
+                            status_label.set_text(&format!("Fehler beim Einfügen: {err}"));
+                        }
+                    }
+                },
+            );
+        })
+    };
+
     {
         let perform_save = Rc::clone(&perform_save);
         save_button.connect_clicked(move |_| {
@@ -1144,6 +1351,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let perform_open = Rc::clone(&perform_open);
         open_button.connect_clicked(move |_| {
             perform_open();
+        });
+    }
+
+    {
+        let perform_insert = Rc::clone(&perform_insert);
+        insert_button.connect_clicked(move |_| {
+            perform_insert();
         });
     }
 
@@ -1742,6 +1956,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let perform_save = Rc::clone(&perform_save);
         let perform_save_as = Rc::clone(&perform_save_as);
         let perform_open = Rc::clone(&perform_open);
+        let perform_insert = Rc::clone(&perform_insert);
         let pen_btn = pen_btn.clone();
         let eraser_btn = eraser_btn.clone();
         let color_btns = color_btns.clone();
@@ -1761,6 +1976,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
                 if (keyval == gdk::Key::o || keyval == gdk::Key::O) && !shift {
                     perform_open();
+                    return glib::Propagation::Stop;
+                }
+                if (keyval == gdk::Key::i || keyval == gdk::Key::I) && !shift {
+                    perform_insert();
                     return glib::Propagation::Stop;
                 }
                 if (keyval == gdk::Key::z || keyval == gdk::Key::Z) && !shift {
