@@ -24,6 +24,9 @@ pub struct RenderConfig {
     pub fade_end_radius_px: f64,
     pub show_grid: bool,
     pub color_by_lod: bool,
+    pub bg_color: [f32; 3],
+    pub grid_fine_color: [f32; 3],
+    pub grid_coarse_color: [f32; 3],
 }
 
 impl Default for RenderConfig {
@@ -36,6 +39,9 @@ impl Default for RenderConfig {
             fade_end_radius_px: 1200.0,
             show_grid: true,
             color_by_lod: false,
+            bg_color: [0.985, 0.982, 0.972],
+            grid_fine_color: [0.78, 0.78, 0.78],
+            grid_coarse_color: [0.60, 0.60, 0.60],
         }
     }
 }

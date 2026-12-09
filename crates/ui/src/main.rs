@@ -1,3 +1,5 @@
+mod theme;
+
 use brainstorm_core::{Camera, CanvasState, MediaItem, MediaKind, StrokeColor, WorldPoint};
 use brainstorm_renderer::gpu::GpuRenderer;
 use brainstorm_renderer::media::{decode_image_bytes, inspect_pdf, PdfRenderWorker};
@@ -6,13 +8,13 @@ use gtk4::prelude::*;
 use gtk4::{
     gdk, gio, glib, Application, ApplicationWindow, Button, CheckButton, CssProvider,
     EventControllerKey, EventControllerMotion, EventControllerScroll, EventControllerScrollFlags,
-    Frame, GLArea, GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation,
-    Separator, SpinButton, ToggleButton,
+    Frame, GLArea, GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, MenuButton,
+    Orientation, Overlay, Popover, Separator, SpinButton, ToggleButton,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Once;
+use theme::ThemeConfig;
 
 const APP_ID: &str = "com.github.phil.brainstorm";
 const DEFAULT_WINDOW_TITLE: &str = "Brainstorm – GPU Infinite Canvas";
@@ -52,40 +54,20 @@ struct TransformDragState {
     mode: TransformMode,
 }
 
-fn install_swatch_css() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        if let Some(display) = gdk::Display::default() {
-            let provider = CssProvider::new();
-            provider.load_from_string(
-                "
-                .swatch {
-                    min-width: 22px;
-                    min-height: 22px;
-                    padding: 0;
-                    border-radius: 50%;
-                    border: 2px solid rgba(0, 0, 0, 0.2);
-                    background-image: none;
-                }
-                .swatch:checked {
-                    border: 3px solid #222;
-                    box-shadow: 0 0 0 2px #ffffff inset;
-                }
-                .swatch-black { background-color: #1a1a1a; }
-                .swatch-blue { background-color: #1c5ed6; }
-                .swatch-red { background-color: #d92b2b; }
-                .swatch-green { background-color: #1f8c45; }
-                .swatch-orange { background-color: #e87a14; }
-                .swatch-purple { background-color: #7d3bed; }
-                ",
-            );
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-    });
+fn apply_theme_update(
+    theme: &ThemeConfig,
+    css_provider: &CssProvider,
+    render_config: &Rc<RefCell<RenderConfig>>,
+    queue_both: &Rc<dyn Fn()>,
+) {
+    css_provider.load_from_string(&theme.to_css());
+    theme.apply_to_render_config(&mut render_config.borrow_mut());
+    theme.save();
+    queue_both();
+}
+
+fn rgba_from_rgb(rgb: [f32; 3]) -> gdk::RGBA {
+    gdk::RGBA::new(rgb[0], rgb[1], rgb[2], 1.0)
 }
 
 struct GpuState {
@@ -265,7 +247,22 @@ fn main() {
 }
 
 fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
-    install_swatch_css();
+    let theme_config = Rc::new(RefCell::new(ThemeConfig::load_or_default()));
+    let theme_css_provider = CssProvider::new();
+    let custom_swatch_css_provider = CssProvider::new();
+    theme_css_provider.load_from_string(&theme_config.borrow().to_css());
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &theme_css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &custom_swatch_css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    }
 
     let (initial_state, initial_path, initial_status) = match initial_file {
         Some(path) => match brainstorm_core::storage::load_board(&path) {
@@ -305,11 +302,16 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let last_cursor = Rc::new(Cell::new((550.0, 375.0)));
     let last_pan_offset = Rc::new(Cell::new((0.0, 0.0)));
     let last_zoom_scale = Rc::new(Cell::new(1.0));
+    let last_pinch_center: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
 
     let gpu_state: Rc<RefCell<Option<GpuState>>> = Rc::new(RefCell::new(None));
     let overview_gpu_state: Rc<RefCell<Option<GpuState>>> = Rc::new(RefCell::new(None));
 
-    let render_config = Rc::new(RefCell::new(RenderConfig::default()));
+    let mut initial_rc = RenderConfig::default();
+    theme_config
+        .borrow()
+        .apply_to_render_config(&mut initial_rc);
+    let render_config = Rc::new(RefCell::new(initial_rc));
     let overview_camera = Rc::new(RefCell::new(Camera::default()));
     let current_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(initial_path.clone()));
 
@@ -319,31 +321,173 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         .default_width(1100)
         .default_height(750)
         .build();
+    window.add_css_class("brainstorm-window");
     update_window_title(&window, initial_path.as_deref());
 
     let header_bar = HeaderBar::new();
+    header_bar.add_css_class("brainstorm-header");
     window.set_titlebar(Some(&header_bar));
 
-    // HeaderBar left: Pen/Eraser/Select, 6-color palette, S/M/L widths, Undo/Redo
-    let tool_box = gtk4::Box::new(Orientation::Horizontal, 4);
-    let pen_btn = ToggleButton::with_label("Pen");
+    // HeaderBar left: Open, Save, Insert (compact icon buttons)
+    let file_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    let open_button = Button::from_icon_name("document-open-symbolic");
+    open_button.set_tooltip_text(Some("Board öffnen (Strg+O)"));
+    let save_button = Button::from_icon_name("document-save-symbolic");
+    save_button.set_tooltip_text(Some(
+        "Speichern (Strg+S) · Strg+Shift+S für Speichern unter",
+    ));
+    let insert_button = Button::from_icon_name("insert-image-symbolic");
+    insert_button.set_tooltip_text(Some("PDF oder Bild einfügen (Strg+I)"));
+    file_box.append(&open_button);
+    file_box.append(&save_button);
+    file_box.append(&insert_button);
+    header_bar.pack_start(&file_box);
+
+    // HeaderBar right (pack_end orders right-to-left): Debug far right, Theme to its left
+    let debug_toggle = ToggleButton::new();
+    debug_toggle.set_icon_name("utilities-system-monitor-symbolic");
+    debug_toggle.set_active(false);
+    debug_toggle.set_tooltip_text(Some("Debug-Ansicht & LOD-Parameter ein-/ausblenden"));
+    header_bar.pack_end(&debug_toggle);
+
+    let theme_menu_btn = MenuButton::builder()
+        .icon_name("preferences-color-symbolic")
+        .tooltip_text("Farbschema & Hintergrund anpassen")
+        .build();
+    header_bar.pack_end(&theme_menu_btn);
+
+    // Root layout: main_box (canvas overlay + debug panel) above compact status bar
+    let root_box = gtk4::Box::new(Orientation::Vertical, 0);
+    window.set_child(Some(&root_box));
+
+    // Main layout container: Horizontal Box containing canvas overlay on left, debug_panel on right
+    let main_box = gtk4::Box::new(Orientation::Horizontal, 0);
+    main_box.set_vexpand(true);
+    root_box.append(&main_box);
+
+    let status_label = Label::new(Some(
+        "Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0",
+    ));
+    status_label.set_xalign(0.0);
+    status_label.add_css_class("brainstorm-statusbar");
+    root_box.append(&status_label);
+
+    let gl_area = GLArea::new();
+    gl_area.set_hexpand(true);
+    gl_area.set_vexpand(true);
+    gl_area.set_required_version(3, 3);
+    gl_area.set_auto_render(true);
+
+    let canvas_overlay = Overlay::new();
+    canvas_overlay.set_hexpand(true);
+    canvas_overlay.set_vexpand(true);
+    canvas_overlay.set_child(Some(&gl_area));
+    main_box.append(&canvas_overlay);
+
+    // Draggable Floating Toolbar inside Canvas Overlay
+    let floating_bar = gtk4::Box::new(Orientation::Horizontal, 3);
+    floating_bar.add_css_class("floating-toolbar");
+    floating_bar.set_halign(gtk4::Align::Start);
+    floating_bar.set_valign(gtk4::Align::Start);
+    floating_bar.set_margin_start(16);
+    floating_bar.set_margin_top(14);
+    canvas_overlay.add_overlay(&floating_bar);
+
+    let drag_handle = Label::new(Some("⋮⋮"));
+    drag_handle.add_css_class("drag-handle");
+    drag_handle.set_tooltip_text(Some("Werkzeugleiste ziehen zum Verschieben"));
+    floating_bar.append(&drag_handle);
+
+    {
+        #[derive(Clone, Copy)]
+        struct ToolbarDragOrigin {
+            start_mx: i32,
+            start_my: i32,
+            start_ox: f64,
+            start_oy: f64,
+        }
+
+        let bar_drag = GestureDrag::new();
+        let drag_origin: Rc<Cell<Option<ToolbarDragOrigin>>> = Rc::new(Cell::new(None));
+        {
+            let drag_handle_w = drag_handle.clone();
+            let floating_bar_w = floating_bar.clone();
+            let overlay_w = canvas_overlay.clone();
+            let drag_origin = Rc::clone(&drag_origin);
+            bar_drag.connect_drag_begin(move |gesture, x, y| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                let pt = gtk4::graphene::Point::new(x as f32, y as f32);
+                if let Some(p) = drag_handle_w.compute_point(&overlay_w, &pt) {
+                    drag_origin.set(Some(ToolbarDragOrigin {
+                        start_mx: floating_bar_w.margin_start(),
+                        start_my: floating_bar_w.margin_top(),
+                        start_ox: p.x() as f64,
+                        start_oy: p.y() as f64,
+                    }));
+                }
+            });
+        }
+        {
+            let drag_handle_w = drag_handle.clone();
+            let floating_bar_w = floating_bar.clone();
+            let overlay_w = canvas_overlay.clone();
+            let drag_origin = Rc::clone(&drag_origin);
+            bar_drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+                let Some(origin) = drag_origin.get() else {
+                    return;
+                };
+                let Some((sx, sy)) = gesture.start_point() else {
+                    return;
+                };
+                let pt = gtk4::graphene::Point::new((sx + offset_x) as f32, (sy + offset_y) as f32);
+                if let Some(p) = drag_handle_w.compute_point(&overlay_w, &pt) {
+                    let max_x = (overlay_w.width() - floating_bar_w.width()).max(0);
+                    let max_y = (overlay_w.height() - floating_bar_w.height()).max(0);
+                    let nx =
+                        (origin.start_mx as f64 + (p.x() as f64 - origin.start_ox)).round() as i32;
+                    let ny =
+                        (origin.start_my as f64 + (p.y() as f64 - origin.start_oy)).round() as i32;
+                    floating_bar_w.set_margin_start(nx.clamp(0, max_x));
+                    floating_bar_w.set_margin_top(ny.clamp(0, max_y));
+                }
+            });
+        }
+        {
+            let drag_origin = Rc::clone(&drag_origin);
+            bar_drag.connect_drag_end(move |_gesture, _ox, _oy| {
+                drag_origin.set(None);
+            });
+        }
+        drag_handle.add_controller(bar_drag);
+    }
+
+    let pen_btn = ToggleButton::new();
+    pen_btn.set_icon_name("document-edit-symbolic");
+    pen_btn.add_css_class("tool-btn");
     pen_btn.set_active(true);
-    pen_btn.set_tooltip_text(Some("Stift (P)"));
-    let eraser_btn = ToggleButton::with_label("Eraser");
+    pen_btn.set_tooltip_text(Some("Stift (P) – Mit Stylus oder Maus zeichnen"));
+
+    let eraser_btn = ToggleButton::new();
+    eraser_btn.set_icon_name("edit-clear-symbolic");
+    eraser_btn.add_css_class("tool-btn");
     eraser_btn.set_group(Some(&pen_btn));
-    eraser_btn.set_tooltip_text(Some("Radierer (E)"));
-    let select_btn = ToggleButton::with_label("Select");
+    eraser_btn.set_tooltip_text(Some(
+        "Radierer (E) – Striche entfernen (oder Stylus-Seitentaste)",
+    ));
+
+    let select_btn = ToggleButton::new();
+    select_btn.set_icon_name("object-select-symbolic");
+    select_btn.add_css_class("tool-btn");
     select_btn.set_group(Some(&pen_btn));
-    select_btn.set_tooltip_text(Some("Auswählen / Verschieben / Skalieren / Drehen (V)"));
-    tool_box.append(&pen_btn);
-    tool_box.append(&eraser_btn);
-    tool_box.append(&select_btn);
-    header_bar.pack_start(&tool_box);
+    select_btn.set_tooltip_text(Some(
+        "Auswählen (V) – Bilder & PDFs verschieben, skalieren, drehen, löschen",
+    ));
 
-    let sep1 = Separator::new(Orientation::Vertical);
-    header_bar.pack_start(&sep1);
+    floating_bar.append(&pen_btn);
+    floating_bar.append(&eraser_btn);
+    floating_bar.append(&select_btn);
+    floating_bar.append(&Separator::new(Orientation::Vertical));
 
-    let palette_box = gtk4::Box::new(Orientation::Horizontal, 4);
     let palette_defs = [
         (StrokeColor::BLACK, "swatch-black", "Schwarz (1)"),
         (StrokeColor::BLUE, "swatch-blue", "Blau (2)"),
@@ -351,9 +495,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         (StrokeColor::GREEN, "swatch-green", "Grün (4)"),
         (StrokeColor::ORANGE, "swatch-orange", "Orange (5)"),
         (StrokeColor::PURPLE, "swatch-purple", "Violett (6)"),
+        (
+            StrokeColor::new(0.96, 0.96, 0.96),
+            "swatch-white",
+            "Weiß (7)",
+        ),
     ];
     let mut color_btns: Vec<ToggleButton> = Vec::with_capacity(palette_defs.len());
-    for &(color, css_class, tooltip) in &palette_defs {
+    let last_preset_color_idx = Rc::new(Cell::new(0_usize));
+    for (idx, &(color, css_class, tooltip)) in palette_defs.iter().enumerate() {
         let btn = ToggleButton::new();
         btn.add_css_class("swatch");
         btn.add_css_class(css_class);
@@ -365,24 +515,99 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             btn.set_active(true);
         }
         let active_color = Rc::clone(&active_color);
+        let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
         btn.connect_toggled(move |b| {
             if b.is_active() {
                 active_color.set(color);
+                last_preset_color_idx.set(idx);
             }
         });
-        palette_box.append(&btn);
+        floating_bar.append(&btn);
         color_btns.push(btn);
     }
-    header_bar.pack_start(&palette_box);
 
-    let sep2 = Separator::new(Orientation::Vertical);
-    header_bar.pack_start(&sep2);
+    let custom_color: Rc<Cell<Option<StrokeColor>>> = Rc::new(Cell::new(None));
+    let custom_color_btn = ToggleButton::new();
+    custom_color_btn.set_icon_name("color-select-symbolic");
+    custom_color_btn.add_css_class("swatch");
+    custom_color_btn.add_css_class("swatch-custom");
+    custom_color_btn.set_valign(gtk4::Align::Center);
+    custom_color_btn.set_tooltip_text(Some("Eigene Stiftfarbe wählen"));
+    if let Some(first) = color_btns.first() {
+        custom_color_btn.set_group(Some(first));
+    }
+    {
+        let active_color = Rc::clone(&active_color);
+        let custom_color = Rc::clone(&custom_color);
+        custom_color_btn.connect_toggled(move |b| {
+            if b.is_active() {
+                if let Some(c) = custom_color.get() {
+                    active_color.set(c);
+                }
+            }
+        });
+    }
+    {
+        let window = window.clone();
+        let active_color = Rc::clone(&active_color);
+        let custom_color = Rc::clone(&custom_color);
+        let custom_swatch_css_provider = custom_swatch_css_provider.clone();
+        let custom_color_btn_ref = custom_color_btn.clone();
+        let color_btns_ref = color_btns.clone();
+        let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
+        custom_color_btn.connect_clicked(move |_| {
+            let cur = custom_color.get().unwrap_or_else(|| active_color.get());
+            let initial_rgba = rgba_from_rgb([cur.r, cur.g, cur.b]);
+            let dialog = gtk4::ColorDialog::builder()
+                .title("Stiftfarbe wählen")
+                .with_alpha(false)
+                .modal(true)
+                .build();
 
-    let width_box = gtk4::Box::new(Orientation::Horizontal, 4);
-    let width_defs: [(&str, f64); 3] = [("S", 2.0), ("M", 4.0), ("L", 8.0)];
+            let active_color = Rc::clone(&active_color);
+            let custom_color = Rc::clone(&custom_color);
+            let custom_swatch_css_provider = custom_swatch_css_provider.clone();
+            let custom_color_btn_ref = custom_color_btn_ref.clone();
+            let color_btns_ref = color_btns_ref.clone();
+            let last_preset_color_idx = Rc::clone(&last_preset_color_idx);
+            dialog.choose_rgba(
+                Some(&window),
+                Some(&initial_rgba),
+                gio::Cancellable::NONE,
+                move |res| match res {
+                    Ok(rgba) => {
+                        let chosen = StrokeColor::new(rgba.red(), rgba.green(), rgba.blue());
+                        custom_color.set(Some(chosen));
+                        active_color.set(chosen);
+                        custom_swatch_css_provider.load_from_string(
+                            &ThemeConfig::custom_swatch_css([chosen.r, chosen.g, chosen.b]),
+                        );
+                        custom_color_btn_ref.set_active(true);
+                    }
+                    Err(_) => {
+                        if custom_color.get().is_none() {
+                            if let Some(prev) = color_btns_ref.get(last_preset_color_idx.get()) {
+                                prev.set_active(true);
+                            }
+                        }
+                    }
+                },
+            );
+        });
+    }
+    floating_bar.append(&custom_color_btn);
+    floating_bar.append(&Separator::new(Orientation::Vertical));
+
+    let width_defs: [(&str, f64, &str); 3] = [
+        ("•", 2.0, "Feine Stiftdicke (2 px)"),
+        ("●", 4.0, "Mittlere Stiftdicke (4 px)"),
+        ("⬤", 8.0, "Dicke Stiftdicke (8 px)"),
+    ];
     let mut width_first: Option<ToggleButton> = None;
-    for (label, width) in width_defs {
+    for (label, width, tooltip) in width_defs {
         let btn = ToggleButton::with_label(label);
+        btn.add_css_class("tool-btn");
+        btn.set_tooltip_text(Some(tooltip));
         if let Some(ref first) = width_first {
             btn.set_group(Some(first));
         } else {
@@ -397,83 +622,37 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 pen_screen_width.set(width);
             }
         });
-        width_box.append(&btn);
+        floating_bar.append(&btn);
     }
-    header_bar.pack_start(&width_box);
+    floating_bar.append(&Separator::new(Orientation::Vertical));
 
-    let sep3 = Separator::new(Orientation::Vertical);
-    header_bar.pack_start(&sep3);
-
-    let history_box = gtk4::Box::new(Orientation::Horizontal, 4);
-    let undo_btn = Button::with_label("↶");
+    let undo_btn = Button::from_icon_name("edit-undo-symbolic");
+    undo_btn.add_css_class("tool-btn");
     undo_btn.set_tooltip_text(Some("Rückgängig (Strg+Z)"));
     undo_btn.set_sensitive(false);
-    let redo_btn = Button::with_label("↷");
+
+    let redo_btn = Button::from_icon_name("edit-redo-symbolic");
+    redo_btn.add_css_class("tool-btn");
     redo_btn.set_tooltip_text(Some("Wiederholen (Strg+Y)"));
     redo_btn.set_sensitive(false);
-    history_box.append(&undo_btn);
-    history_box.append(&redo_btn);
-    header_bar.pack_start(&history_box);
 
-    // HeaderBar right: Clear, Reset View, Debug, Save, Open
-    let clear_button = Button::with_label("Clear");
-    header_bar.pack_end(&clear_button);
+    let reset_view_button = Button::from_icon_name("view-restore-symbolic");
+    reset_view_button.add_css_class("tool-btn");
+    reset_view_button.set_tooltip_text(Some("Ansicht zurücksetzen auf 100 % (0)"));
 
-    let reset_view_button = Button::with_label("Reset View");
-    header_bar.pack_end(&reset_view_button);
+    let clear_button = Button::from_icon_name("user-trash-symbolic");
+    clear_button.add_css_class("tool-btn");
+    clear_button.set_tooltip_text(Some("Alles löschen (mit Bestätigung)"));
 
-    let debug_toggle = ToggleButton::with_label("Debug");
-    debug_toggle.set_active(false);
-    header_bar.pack_end(&debug_toggle);
-
-    let sep_end = Separator::new(Orientation::Vertical);
-    header_bar.pack_end(&sep_end);
-
-    let save_button = Button::with_label("Save");
-    save_button.set_tooltip_text(Some("Speichern (Strg+S), Strg+Shift+S für Speichern unter"));
-    header_bar.pack_end(&save_button);
-
-    let open_button = Button::with_label("Open");
-    open_button.set_tooltip_text(Some("Board öffnen (Strg+O)"));
-    header_bar.pack_end(&open_button);
-
-    let insert_button = Button::with_label("Insert");
-    insert_button.set_tooltip_text(Some("PDF oder Bild einfügen (Strg+I)"));
-    header_bar.pack_end(&insert_button);
-
-    // Root layout: main_box (canvas + debug panel) above compact status bar
-    let root_box = gtk4::Box::new(Orientation::Vertical, 0);
-    window.set_child(Some(&root_box));
-
-    // Main layout container: Horizontal Box containing main GLArea on left, debug_panel on right
-    let main_box = gtk4::Box::new(Orientation::Horizontal, 0);
-    main_box.set_vexpand(true);
-    root_box.append(&main_box);
-
-    let status_label = Label::new(Some(
-        "Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0",
-    ));
-    status_label.set_xalign(0.0);
-    status_label.set_margin_start(8);
-    status_label.set_margin_end(8);
-    status_label.set_margin_top(2);
-    status_label.set_margin_bottom(2);
-    root_box.append(&status_label);
-
-    let gl_area = GLArea::new();
-    gl_area.set_hexpand(true);
-    gl_area.set_vexpand(true);
-    gl_area.set_required_version(3, 3);
-    gl_area.set_auto_render(true);
-    main_box.append(&gl_area);
+    floating_bar.append(&undo_btn);
+    floating_bar.append(&redo_btn);
+    floating_bar.append(&reset_view_button);
+    floating_bar.append(&clear_button);
 
     // Debug Panel (Sidebar)
     let debug_panel = gtk4::Box::new(Orientation::Vertical, 8);
+    debug_panel.add_css_class("brainstorm-debug-panel");
     debug_panel.set_width_request(340);
-    debug_panel.set_margin_top(8);
-    debug_panel.set_margin_bottom(8);
-    debug_panel.set_margin_start(8);
-    debug_panel.set_margin_end(8);
     debug_panel.set_visible(false);
     main_box.append(&debug_panel);
 
@@ -483,7 +662,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let debug_panel_ref = debug_panel.clone();
 
     let overview_gl_area_ref_q = Rc::clone(&overview_gl_area_ref);
-    let queue_both = Rc::new(move || {
+    let queue_both: Rc<dyn Fn()> = Rc::new(move || {
         gl_area_clone_q.queue_render();
         if debug_panel_ref.is_visible() {
             if let Some(ref o_area) = *overview_gl_area_ref_q.borrow() {
@@ -493,6 +672,141 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             }
         }
     });
+
+    // Theme Popover in HeaderBar
+    {
+        let theme_popover = Popover::new();
+        theme_popover.add_css_class("theme-popover");
+        let pop_box = gtk4::Box::new(Orientation::Vertical, 8);
+        pop_box.set_margin_top(4);
+        pop_box.set_margin_bottom(4);
+        pop_box.set_margin_start(4);
+        pop_box.set_margin_end(4);
+
+        let presets_title = Label::new(Some("Presets"));
+        presets_title.set_xalign(0.0);
+        pop_box.append(&presets_title);
+
+        let preset_grid = gtk4::Grid::new();
+        preset_grid.set_row_spacing(6);
+        preset_grid.set_column_spacing(6);
+        preset_grid.set_column_homogeneous(true);
+
+        type PresetDef = (&'static str, fn() -> ThemeConfig, i32, i32);
+        let preset_defs: [PresetDef; 4] = [
+            ("Papier (Hell)", ThemeConfig::paper, 0, 0),
+            ("Reinweiß", ThemeConfig::pure_white, 1, 0),
+            ("Dark Mode", ThemeConfig::dark, 0, 1),
+            ("Sepia", ThemeConfig::sepia, 1, 1),
+        ];
+        for (label, preset_fn, col, row) in preset_defs {
+            let btn = Button::with_label(label);
+            let theme_config = Rc::clone(&theme_config);
+            let theme_css_provider = theme_css_provider.clone();
+            let render_config = Rc::clone(&render_config);
+            let queue_both = Rc::clone(&queue_both);
+            btn.connect_clicked(move |_| {
+                let next = preset_fn();
+                *theme_config.borrow_mut() = next;
+                apply_theme_update(&next, &theme_css_provider, &render_config, &queue_both);
+            });
+            preset_grid.attach(&btn, col, row, 1, 1);
+        }
+        pop_box.append(&preset_grid);
+
+        pop_box.append(&Separator::new(Orientation::Horizontal));
+
+        let custom_title = Label::new(Some("Farben anpassen"));
+        custom_title.set_xalign(0.0);
+        pop_box.append(&custom_title);
+
+        #[derive(Clone, Copy)]
+        enum ThemeField {
+            Bg,
+            Grid,
+            UiBg,
+            UiFg,
+            UiAccent,
+        }
+
+        let field_defs: [(&str, &str, ThemeField); 5] = [
+            ("Hintergrundfarbe", "theme-dot-bg", ThemeField::Bg),
+            ("Rasterfarbe", "theme-dot-grid", ThemeField::Grid),
+            ("UI-Hintergrund", "theme-dot-ui-bg", ThemeField::UiBg),
+            ("UI-Text", "theme-dot-ui-fg", ThemeField::UiFg),
+            ("Akzentfarbe", "theme-dot-ui-accent", ThemeField::UiAccent),
+        ];
+        for (label_text, dot_class, field) in field_defs {
+            let row_box = gtk4::Box::new(Orientation::Horizontal, 8);
+            let dot = gtk4::Box::new(Orientation::Horizontal, 0);
+            dot.add_css_class("theme-color-dot");
+            dot.add_css_class(dot_class);
+            dot.set_valign(gtk4::Align::Center);
+            let lbl = Label::new(Some(label_text));
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            row_box.append(&dot);
+            row_box.append(&lbl);
+
+            let btn = Button::new();
+            btn.set_child(Some(&row_box));
+            let window = window.clone();
+            let theme_config = Rc::clone(&theme_config);
+            let theme_css_provider = theme_css_provider.clone();
+            let render_config = Rc::clone(&render_config);
+            let queue_both = Rc::clone(&queue_both);
+            btn.connect_clicked(move |_| {
+                let current = *theme_config.borrow();
+                let rgb = match field {
+                    ThemeField::Bg => current.bg_color,
+                    ThemeField::Grid => current.grid_color,
+                    ThemeField::UiBg => current.ui_bg,
+                    ThemeField::UiFg => current.ui_fg,
+                    ThemeField::UiAccent => current.ui_accent,
+                };
+                let initial_rgba = rgba_from_rgb(rgb);
+                let dialog = gtk4::ColorDialog::builder()
+                    .title(label_text)
+                    .with_alpha(false)
+                    .modal(true)
+                    .build();
+
+                let theme_config = Rc::clone(&theme_config);
+                let theme_css_provider = theme_css_provider.clone();
+                let render_config = Rc::clone(&render_config);
+                let queue_both = Rc::clone(&queue_both);
+                dialog.choose_rgba(
+                    Some(&window),
+                    Some(&initial_rgba),
+                    gio::Cancellable::NONE,
+                    move |res| {
+                        if let Ok(rgba) = res {
+                            let next_rgb = [rgba.red(), rgba.green(), rgba.blue()];
+                            let mut next = *theme_config.borrow();
+                            match field {
+                                ThemeField::Bg => next.bg_color = next_rgb,
+                                ThemeField::Grid => next.grid_color = next_rgb,
+                                ThemeField::UiBg => next.ui_bg = next_rgb,
+                                ThemeField::UiFg => next.ui_fg = next_rgb,
+                                ThemeField::UiAccent => next.ui_accent = next_rgb,
+                            }
+                            *theme_config.borrow_mut() = next;
+                            apply_theme_update(
+                                &next,
+                                &theme_css_provider,
+                                &render_config,
+                                &queue_both,
+                            );
+                        }
+                    },
+                );
+            });
+            pop_box.append(&btn);
+        }
+
+        theme_popover.set_child(Some(&pop_box));
+        theme_menu_btn.set_popover(Some(&theme_popover));
+    }
 
     {
         let active_tool = Rc::clone(&active_tool);
@@ -965,10 +1279,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let fade_end_spin = fade_end_spin.clone();
         let show_grid_check = show_grid_check.clone();
         let color_lod_check = color_lod_check.clone();
+        let theme_config = Rc::clone(&theme_config);
         let queue_both = Rc::clone(&queue_both);
 
         reset_defaults_btn.connect_clicked(move |_| {
-            let def = RenderConfig::default();
+            let mut def = RenderConfig::default();
+            theme_config.borrow().apply_to_render_config(&mut def);
             {
                 let mut cfg = render_config.borrow_mut();
                 *cfg = def;
@@ -1512,8 +1828,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         });
     }
 
-    // Clear button callback
+    // Clear button callback (with AlertDialog confirmation)
     {
+        let window = window.clone();
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
@@ -1522,21 +1839,41 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
         clear_button.connect_clicked(move |_| {
-            pdf_worker.clear_in_flight();
-            selected_media_id.set(None);
-            *transform_drag.borrow_mut() = None;
-            let mut state = canvas_state.borrow_mut();
-            state.clear();
-            let zoom = state.camera.zoom;
-            let stroke_count = state.stroke_count();
-            drop(state);
-            sync_history_buttons();
-            queue_both();
-            status_label.set_text(&format!(
-                "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
-                format_zoom(zoom),
-                stroke_count
-            ));
+            let dialog = gtk4::AlertDialog::builder()
+                .message("Alles löschen?")
+                .detail("Möchtest du wirklich alle Striche und eingefügten Bilder/PDFs entfernen? (Kann danach mit Strg+Z rückgängig gemacht werden.)")
+                .buttons(["Abbrechen", "Alles löschen"])
+                .cancel_button(0)
+                .default_button(0)
+                .modal(true)
+                .build();
+
+            let canvas_state = Rc::clone(&canvas_state);
+            let queue_both = Rc::clone(&queue_both);
+            let sync_history_buttons = Rc::clone(&sync_history_buttons);
+            let status_label = status_label.clone();
+            let pdf_worker = Rc::clone(&pdf_worker);
+            let selected_media_id = Rc::clone(&selected_media_id);
+            let transform_drag = Rc::clone(&transform_drag);
+            dialog.choose(Some(&window), gio::Cancellable::NONE, move |res| {
+                if matches!(res, Ok(1)) {
+                    pdf_worker.clear_in_flight();
+                    selected_media_id.set(None);
+                    *transform_drag.borrow_mut() = None;
+                    let mut state = canvas_state.borrow_mut();
+                    state.clear();
+                    let zoom = state.camera.zoom;
+                    let stroke_count = state.stroke_count();
+                    drop(state);
+                    sync_history_buttons();
+                    queue_both();
+                    status_label.set_text(&format!(
+                        "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                }
+            });
         });
     }
 
@@ -2224,8 +2561,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     }
     gl_area.add_controller(drop_target);
 
-    // Scroll Zoom (EventControllerScroll)
-    let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+    // Scroll Pan & Zoom (EventControllerScroll: Touchpad 2-Finger-Scroll vs. Ctrl/Wheel Zoom)
+    let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
@@ -2233,21 +2570,39 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let last_cursor = Rc::clone(&last_cursor);
 
-        scroll.connect_scroll(move |_controller, _dx, dy| {
-            let factor = 1.15_f64.powf(-dy);
+        scroll.connect_scroll(move |controller, dx, dy| {
+            let ctrl = controller
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            let unit = controller.unit();
+            let is_wheel = unit == gdk::ScrollUnit::Wheel;
             let vw = gl_area.width() as f64;
             let vh = gl_area.height() as f64;
-            let (cx, cy) = last_cursor.get();
 
             let mut state = canvas_state.borrow_mut();
-            state.camera.zoom_at_screen_point(factor, cx, cy, vw, vh);
+            let source = if ctrl || is_wheel {
+                let zoom_dy = if is_wheel { dy } else { dy / 20.0 };
+                let factor = 1.15_f64.powf(-zoom_dy);
+                let (cx, cy) = last_cursor.get();
+                state.camera.zoom_at_screen_point(factor, cx, cy, vw, vh);
+                "Mouse/Scroll"
+            } else {
+                let (pan_x, pan_y) = if unit == gdk::ScrollUnit::Surface {
+                    (-dx, -dy)
+                } else {
+                    (-dx * 40.0, -dy * 40.0)
+                };
+                state.camera.pan_screen_delta(pan_x, pan_y);
+                "Touchpad/Pan"
+            };
             let zoom = state.camera.zoom;
             let stroke_count = state.stroke_count();
             drop(state);
 
             queue_both();
             status_label.set_text(&format!(
-                "Source: Mouse/Scroll | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                "Source: {} | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                source,
                 format_zoom(zoom),
                 stroke_count
             ));
@@ -2257,12 +2612,14 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     }
     gl_area.add_controller(scroll);
 
-    // Pinch-to-Zoom (GestureZoom)
+    // Pinch-to-Zoom + 2-Finger Pan (GestureZoom)
     let zoom_gesture = GestureZoom::new();
     {
         let last_zoom_scale = Rc::clone(&last_zoom_scale);
-        zoom_gesture.connect_begin(move |_gesture, _seq| {
+        let last_pinch_center = Rc::clone(&last_pinch_center);
+        zoom_gesture.connect_begin(move |gesture, _seq| {
             last_zoom_scale.set(1.0);
+            last_pinch_center.set(gesture.bounding_box_center());
         });
     }
 
@@ -2272,34 +2629,53 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let last_zoom_scale = Rc::clone(&last_zoom_scale);
+        let last_pinch_center = Rc::clone(&last_pinch_center);
 
         zoom_gesture.connect_scale_changed(move |gesture, scale| {
+            let vw = gl_area.width() as f64;
+            let vh = gl_area.height() as f64;
+            let center = gesture
+                .bounding_box_center()
+                .unwrap_or((vw * 0.5, vh * 0.5));
+
+            let mut state = canvas_state.borrow_mut();
+            if let Some((prev_x, prev_y)) = last_pinch_center.get() {
+                state
+                    .camera
+                    .pan_screen_delta(center.0 - prev_x, center.1 - prev_y);
+            }
+            last_pinch_center.set(Some(center));
+
             let prev_scale = last_zoom_scale.get();
             if prev_scale > 0.0 && scale > 0.0 {
                 let factor = scale / prev_scale;
                 last_zoom_scale.set(scale);
-
-                let vw = gl_area.width() as f64;
-                let vh = gl_area.height() as f64;
-                let center = gesture
-                    .bounding_box_center()
-                    .unwrap_or((vw * 0.5, vh * 0.5));
-
-                let mut state = canvas_state.borrow_mut();
                 state
                     .camera
                     .zoom_at_screen_point(factor, center.0, center.1, vw, vh);
-                let zoom = state.camera.zoom;
-                let stroke_count = state.stroke_count();
-                drop(state);
-
-                queue_both();
-                status_label.set_text(&format!(
-                    "Source: Touch/Pinch | Pressure: 0.00 | Zoom: {} | Strokes: {}",
-                    format_zoom(zoom),
-                    stroke_count
-                ));
             }
+            let zoom = state.camera.zoom;
+            let stroke_count = state.stroke_count();
+            drop(state);
+
+            queue_both();
+            status_label.set_text(&format!(
+                "Source: Touch/Pinch | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                format_zoom(zoom),
+                stroke_count
+            ));
+        });
+    }
+    {
+        let last_pinch_center = Rc::clone(&last_pinch_center);
+        zoom_gesture.connect_end(move |_gesture, _seq| {
+            last_pinch_center.set(None);
+        });
+    }
+    {
+        let last_pinch_center = Rc::clone(&last_pinch_center);
+        zoom_gesture.connect_cancel(move |_gesture, _seq| {
+            last_pinch_center.set(None);
         });
     }
     gl_area.add_controller(zoom_gesture);
@@ -2438,6 +2814,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 gdk::Key::_4 => Some(3),
                 gdk::Key::_5 => Some(4),
                 gdk::Key::_6 => Some(5),
+                gdk::Key::_7 => Some(6),
                 _ => None,
             } {
                 if let Some(btn) = color_btns.get(idx) {

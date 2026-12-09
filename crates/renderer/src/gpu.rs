@@ -86,6 +86,9 @@ struct GridUniforms {
     u_origin_coarse: glow::UniformLocation,
     u_fine_alpha: glow::UniformLocation,
     u_coarse_alpha: glow::UniformLocation,
+    u_bg_color: glow::UniformLocation,
+    u_grid_fine_color: glow::UniformLocation,
+    u_grid_coarse_color: glow::UniformLocation,
 }
 
 struct CapsuleUniforms {
@@ -123,6 +126,9 @@ impl GpuRenderer {
             uniform vec2 u_origin_coarse;\n\
             uniform float u_fine_alpha;\n\
             uniform float u_coarse_alpha;\n\
+            uniform vec3 u_bg_color;\n\
+            uniform vec3 u_grid_fine_color;\n\
+            uniform vec3 u_grid_coarse_color;\n\
             void main() {\n\
                 vec2 p = vec2(gl_FragCoord.x / u_scale, u_viewport.y - gl_FragCoord.y / u_scale);\n\
                 vec2 df = mod(p - u_origin_fine + 0.5 * u_fine_px, u_fine_px) - 0.5 * u_fine_px;\n\
@@ -131,9 +137,9 @@ impl GpuRenderer {
                 vec2 dc = mod(p - u_origin_coarse + 0.5 * u_coarse_px, u_coarse_px) - 0.5 * u_coarse_px;\n\
                 float dist_c = length(dc);\n\
                 float dot_c = smoothstep(1.8 + 0.5, 1.8 - 0.5, dist_c);\n\
-                vec3 col = vec3(1.0);\n\
-                col = mix(col, vec3(0.85), dot_f * u_fine_alpha);\n\
-                col = mix(col, vec3(0.7), dot_c * u_coarse_alpha);\n\
+                vec3 col = u_bg_color;\n\
+                col = mix(col, u_grid_fine_color, dot_f * u_fine_alpha);\n\
+                col = mix(col, u_grid_coarse_color, dot_c * u_coarse_alpha);\n\
                 frag_color = vec4(col, 1.0);\n\
             }";
 
@@ -253,6 +259,15 @@ impl GpuRenderer {
             u_coarse_alpha: gl
                 .get_uniform_location(grid_program, "u_coarse_alpha")
                 .ok_or_else(|| "Missing u_coarse_alpha in grid shader".to_string())?,
+            u_bg_color: gl
+                .get_uniform_location(grid_program, "u_bg_color")
+                .ok_or_else(|| "Missing u_bg_color in grid shader".to_string())?,
+            u_grid_fine_color: gl
+                .get_uniform_location(grid_program, "u_grid_fine_color")
+                .ok_or_else(|| "Missing u_grid_fine_color in grid shader".to_string())?,
+            u_grid_coarse_color: gl
+                .get_uniform_location(grid_program, "u_grid_coarse_color")
+                .ok_or_else(|| "Missing u_grid_coarse_color in grid shader".to_string())?,
         };
 
         let capsule_locs = CapsuleUniforms {
@@ -476,7 +491,12 @@ impl GpuRenderer {
             // Pass 1: Dot-Grid
             // -----------------------------------------------------------------
             if !config.show_grid {
-                self.gl.clear_color(1.0, 1.0, 1.0, 1.0);
+                self.gl.clear_color(
+                    config.bg_color[0],
+                    config.bg_color[1],
+                    config.bg_color[2],
+                    1.0,
+                );
                 self.gl.clear(glow::COLOR_BUFFER_BIT);
             } else {
                 let gl = &self.gl;
@@ -517,6 +537,24 @@ impl GpuRenderer {
                 );
                 gl.uniform_1_f32(Some(&self.grid_locs.u_fine_alpha), fine_alpha);
                 gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_alpha), coarse_alpha);
+                gl.uniform_3_f32(
+                    Some(&self.grid_locs.u_bg_color),
+                    config.bg_color[0],
+                    config.bg_color[1],
+                    config.bg_color[2],
+                );
+                gl.uniform_3_f32(
+                    Some(&self.grid_locs.u_grid_fine_color),
+                    config.grid_fine_color[0],
+                    config.grid_fine_color[1],
+                    config.grid_fine_color[2],
+                );
+                gl.uniform_3_f32(
+                    Some(&self.grid_locs.u_grid_coarse_color),
+                    config.grid_coarse_color[0],
+                    config.grid_coarse_color[1],
+                    config.grid_coarse_color[2],
+                );
 
                 gl.bind_vertex_array(Some(self.grid_vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
