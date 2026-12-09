@@ -19,7 +19,8 @@ pub struct RenderConfig {
     pub cull_px: f64,
     pub dot_hint_px: f64,
     pub min_segment_px: f64,
-    pub mega_poly_radius_px: f64,
+    pub fade_start_radius_px: f64,
+    pub fade_end_radius_px: f64,
     pub show_grid: bool,
     pub color_by_lod: bool,
 }
@@ -30,7 +31,8 @@ impl Default for RenderConfig {
             cull_px: 0.5,
             dot_hint_px: 2.5,
             min_segment_px: 1.5,
-            mega_poly_radius_px: 50_000.0,
+            fade_start_radius_px: 300.0,
+            fade_end_radius_px: 1200.0,
             show_grid: true,
             color_by_lod: false,
         }

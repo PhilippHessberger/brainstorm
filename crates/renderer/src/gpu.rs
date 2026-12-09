@@ -2,8 +2,8 @@ use brainstorm_core::{BBox, Camera, CanvasState, Stroke, WorldPoint};
 use glow::HasContext;
 
 use crate::{
-    adaptive_grid_spacing, classify_stroke_lod_with_config, clip_segment_to_rect,
-    clip_thick_segment_to_rect, RenderConfig, RenderStats, StrokeLod,
+    adaptive_grid_spacing, classify_stroke_lod_with_config, clip_segment_to_rect, RenderConfig,
+    RenderStats, StrokeLod,
 };
 
 #[repr(C)]
@@ -316,6 +316,10 @@ impl GpuRenderer {
     ) -> RenderStats {
         let mut stats = RenderStats::default();
         let camera = camera_override.unwrap_or(&state.camera);
+        let ref_cam = match lod_reference {
+            Some((rc, _)) => rc,
+            None => camera,
+        };
 
         unsafe {
             let gl = &self.gl;
@@ -394,8 +398,8 @@ impl GpuRenderer {
 
                 stats.strokes_total += 1;
 
-                let lod_res = if let Some((ref_cam, ref_viewport)) = lod_reference {
-                    classify_stroke_lod_with_config(stroke, ref_cam, &ref_viewport, config)
+                let lod_res = if let Some((ref_cam_inner, ref_viewport)) = lod_reference {
+                    classify_stroke_lod_with_config(stroke, ref_cam_inner, &ref_viewport, config)
                 } else {
                     match min_seg_px_override {
                         Some(val) => StrokeLod::Full {
@@ -439,9 +443,6 @@ impl GpuRenderer {
                     }
                 }
 
-                let is_culled_in_ref =
-                    matches!(lod_res, StrokeLod::Culled) && lod_reference.is_some();
-                let _ = is_culled_in_ref;
                 let min_segment_px = match lod_res {
                     StrokeLod::Full { min_segment_px } => min_segment_px,
                     _ => 0.0,
@@ -449,15 +450,17 @@ impl GpuRenderer {
 
                 let mut last_screen_pt: Option<(f64, f64)> = None;
                 let mut last_r = 0.0;
+                let mut last_world_r = 0.0;
 
                 for (i, pt) in stroke.points.iter().enumerate() {
                     let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
-                    let r =
-                        0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64);
+                    let world_r = 0.5 * stroke.base_width * (0.2 + 1.3 * pt.pressure as f64);
+                    let r = world_r * camera.zoom;
 
                     if i == 0 {
                         last_screen_pt = Some((sx, sy));
                         last_r = r;
+                        last_world_r = world_r;
                         continue;
                     }
 
@@ -479,165 +482,182 @@ impl GpuRenderer {
                     let y1 = sy;
                     let r0 = last_r;
                     let r1 = r;
+                    let world_r_avg = (last_world_r + world_r) * 0.5;
+                    let ref_r = world_r_avg * ref_cam.zoom;
 
-                    let raw_max_r = r0.max(r1);
-                    let alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
-                    let default_color = [0.1, 0.1, 0.1, alpha];
-                    let poly_color = if config.color_by_lod {
-                        [0.9, 0.4, 0.05, alpha]
-                    } else {
-                        default_color
-                    };
-                    let capsule_color = default_color;
+                    let fade_start = config.fade_start_radius_px;
+                    let fade_end = config.fade_end_radius_px.max(fade_start + 1.0);
 
-                    if raw_max_r > config.mega_poly_radius_px {
-                        if let Some(poly) = clip_thick_segment_to_rect(
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            raw_max_r * 2.0,
-                            0.0,
-                            0.0,
-                            logical_w,
-                            logical_h,
-                        ) {
-                            let slice = poly.as_slice();
-                            if slice.len() >= 3 {
-                                let p0 = slice[0];
-                                for j in 1..(slice.len() - 1) {
-                                    let p1 = slice[j];
-                                    let p2 = slice[j + 1];
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p0.0 as f32, p0.1 as f32],
-                                        color: poly_color,
-                                    });
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p1.0 as f32, p1.1 as f32],
-                                        color: poly_color,
-                                    });
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p2.0 as f32, p2.1 as f32],
-                                        color: poly_color,
-                                    });
-                                }
+                    if ref_r >= fade_end {
+                        if lod_reference.is_some() {
+                            // Debug overview: very pale orange-gray
+                            let raw_max_r = r0.max(r1);
+                            let min_bx = x0.min(x1) - raw_max_r - 2.0;
+                            let max_bx = x0.max(x1) + raw_max_r + 2.0;
+                            let min_by = y0.min(y1) - raw_max_r - 2.0;
+                            let max_by = y0.max(y1) + raw_max_r + 2.0;
+                            if max_bx >= 0.0
+                                && min_bx <= logical_w
+                                && max_by >= 0.0
+                                && min_by <= logical_h
+                            {
+                                self.instances.push(CapsuleInstance {
+                                    p0: [x0 as f32, y0 as f32],
+                                    p1: [x1 as f32, y1 as f32],
+                                    r0: r0.max(0.25) as f32,
+                                    r1: r1.max(0.25) as f32,
+                                    color: [0.92, 0.55, 0.2, 0.25],
+                                });
                             }
                         }
-                    } else {
-                        // Quick BBox check
-                        let min_bx = x0.min(x1) - raw_max_r - 2.0;
-                        let max_bx = x0.max(x1) + raw_max_r + 2.0;
-                        let min_by = y0.min(y1) - raw_max_r - 2.0;
-                        let max_by = y0.max(y1) + raw_max_r + 2.0;
+                        // Otherwise (main view): completely skip (0 GPU cost)
+                        last_screen_pt = Some((sx, sy));
+                        last_r = r;
+                        last_world_r = world_r;
+                        continue;
+                    }
 
-                        if max_bx >= 0.0
-                            && min_bx <= logical_w
-                            && max_by >= 0.0
-                            && min_by <= logical_h
+                    let mut alpha_factor = 1.0f32;
+                    let mut is_fade_zone = false;
+                    if ref_r > fade_start {
+                        alpha_factor = (1.0 - (ref_r - fade_start) / (fade_end - fade_start))
+                            .clamp(0.0, 1.0) as f32;
+                        is_fade_zone = true;
+                    }
+
+                    let raw_max_r = r0.max(r1);
+                    let base_alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
+                    let alpha = base_alpha * alpha_factor;
+
+                    let capsule_color =
+                        if config.color_by_lod || lod_reference.is_some() || is_fade_zone {
+                            [0.92, 0.42, 0.05, alpha]
+                        } else {
+                            [0.1, 0.1, 0.1, alpha]
+                        };
+
+                    // Quick BBox check
+                    let min_bx = x0.min(x1) - raw_max_r - 2.0;
+                    let max_bx = x0.max(x1) + raw_max_r + 2.0;
+                    let min_by = y0.min(y1) - raw_max_r - 2.0;
+                    let max_by = y0.max(y1) + raw_max_r + 2.0;
+
+                    if max_bx >= 0.0 && min_bx <= logical_w && max_by >= 0.0 && min_by <= logical_h
+                    {
+                        let pad = raw_max_r + 8.0;
+                        let (cx0, cy0, cx1, cy1) = if x0 < -1e6
+                            || x0 > 1e6
+                            || y0 < -1e6
+                            || y0 > 1e6
+                            || x1 < -1e6
+                            || x1 > 1e6
+                            || y1 < -1e6
+                            || y1 > 1e6
                         {
-                            let pad = raw_max_r + 8.0;
-                            let (cx0, cy0, cx1, cy1) = if x0 < -1e6
-                                || x0 > 1e6
-                                || y0 < -1e6
-                                || y0 > 1e6
-                                || x1 < -1e6
-                                || x1 > 1e6
-                                || y1 < -1e6
-                                || y1 > 1e6
-                            {
-                                match clip_segment_to_rect(
-                                    x0,
-                                    y0,
-                                    x1,
-                                    y1,
-                                    -pad,
-                                    -pad,
-                                    logical_w + pad,
-                                    logical_h + pad,
-                                ) {
-                                    Some(((bx0, by0), (bx1, by1))) => (bx0, by0, bx1, by1),
-                                    None => {
-                                        last_screen_pt = Some((sx, sy));
-                                        last_r = r;
-                                        continue;
-                                    }
+                            match clip_segment_to_rect(
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                -pad,
+                                -pad,
+                                logical_w + pad,
+                                logical_h + pad,
+                            ) {
+                                Some(((bx0, by0), (bx1, by1))) => (bx0, by0, bx1, by1),
+                                None => {
+                                    last_screen_pt = Some((sx, sy));
+                                    last_r = r;
+                                    last_world_r = world_r;
+                                    continue;
                                 }
-                            } else {
-                                (x0, y0, x1, y1)
-                            };
+                            }
+                        } else {
+                            (x0, y0, x1, y1)
+                        };
 
-                            let r0_draw = r0.max(0.25) as f32;
-                            let r1_draw = r1.max(0.25) as f32;
+                        let r0_draw = r0.max(0.25) as f32;
+                        let r1_draw = r1.max(0.25) as f32;
 
-                            self.instances.push(CapsuleInstance {
-                                p0: [cx0 as f32, cy0 as f32],
-                                p1: [cx1 as f32, cy1 as f32],
-                                r0: r0_draw,
-                                r1: r1_draw,
-                                color: capsule_color,
-                            });
-                        }
+                        self.instances.push(CapsuleInstance {
+                            p0: [cx0 as f32, cy0 as f32],
+                            p1: [cx1 as f32, cy1 as f32],
+                            r0: r0_draw,
+                            r1: r1_draw,
+                            color: capsule_color,
+                        });
                     }
 
                     last_screen_pt = Some((sx, sy));
                     last_r = r;
+                    last_world_r = world_r;
                 }
 
                 if stroke.points.len() == 1 {
                     let pt = stroke.points[0];
                     let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
-                    let r =
-                        0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64);
-                    let raw_max_r = r;
-                    let alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
-                    let default_color = [0.1, 0.1, 0.1, alpha];
-                    let poly_color = if config.color_by_lod {
-                        [0.9, 0.4, 0.05, alpha]
-                    } else {
-                        default_color
-                    };
+                    let world_r = 0.5 * stroke.base_width * (0.2 + 1.3 * pt.pressure as f64);
+                    let r = world_r * camera.zoom;
+                    let ref_r = world_r * ref_cam.zoom;
 
-                    if raw_max_r > config.mega_poly_radius_px {
-                        if let Some(poly) = clip_thick_segment_to_rect(
-                            sx,
-                            sy,
-                            sx,
-                            sy,
-                            raw_max_r * 2.0,
-                            0.0,
-                            0.0,
-                            logical_w,
-                            logical_h,
-                        ) {
-                            let slice = poly.as_slice();
-                            if slice.len() >= 3 {
-                                let p0 = slice[0];
-                                for j in 1..(slice.len() - 1) {
-                                    let p1 = slice[j];
-                                    let p2 = slice[j + 1];
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p0.0 as f32, p0.1 as f32],
-                                        color: poly_color,
-                                    });
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p1.0 as f32, p1.1 as f32],
-                                        color: poly_color,
-                                    });
-                                    self.poly_verts.push(PolyVertex {
-                                        pos: [p2.0 as f32, p2.1 as f32],
-                                        color: poly_color,
-                                    });
-                                }
+                    let fade_start = config.fade_start_radius_px;
+                    let fade_end = config.fade_end_radius_px.max(fade_start + 1.0);
+
+                    if ref_r >= fade_end {
+                        if lod_reference.is_some() {
+                            let min_bx = sx - r - 2.0;
+                            let max_bx = sx + r + 2.0;
+                            let min_by = sy - r - 2.0;
+                            let max_by = sy + r + 2.0;
+                            if max_bx >= 0.0
+                                && min_bx <= logical_w
+                                && max_by >= 0.0
+                                && min_by <= logical_h
+                            {
+                                self.instances.push(CapsuleInstance {
+                                    p0: [sx as f32, sy as f32],
+                                    p1: [sx as f32, sy as f32],
+                                    r0: r.max(0.25) as f32,
+                                    r1: r.max(0.25) as f32,
+                                    color: [0.92, 0.55, 0.2, 0.25],
+                                });
                             }
                         }
-                    } else {
+                        return;
+                    }
+
+                    let mut alpha_factor = 1.0f32;
+                    let mut is_fade_zone = false;
+                    if ref_r > fade_start {
+                        alpha_factor = (1.0 - (ref_r - fade_start) / (fade_end - fade_start))
+                            .clamp(0.0, 1.0) as f32;
+                        is_fade_zone = true;
+                    }
+
+                    let base_alpha = ((r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
+                    let alpha = base_alpha * alpha_factor;
+
+                    let capsule_color =
+                        if config.color_by_lod || lod_reference.is_some() || is_fade_zone {
+                            [0.92, 0.42, 0.05, alpha]
+                        } else {
+                            [0.1, 0.1, 0.1, alpha]
+                        };
+
+                    let min_bx = sx - r - 2.0;
+                    let max_bx = sx + r + 2.0;
+                    let min_by = sy - r - 2.0;
+                    let max_by = sy + r + 2.0;
+
+                    if max_bx >= 0.0 && min_bx <= logical_w && max_by >= 0.0 && min_by <= logical_h
+                    {
                         let r_draw = r.max(0.25) as f32;
                         self.instances.push(CapsuleInstance {
                             p0: [sx as f32, sy as f32],
                             p1: [sx as f32, sy as f32],
                             r0: r_draw,
                             r1: r_draw,
-                            color: default_color,
+                            color: capsule_color,
                         });
                     }
                 }

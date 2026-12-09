@@ -399,13 +399,21 @@ fn build_ui(app: &Application) {
         2,
         render_config.borrow().min_segment_px,
     );
-    let (mega_row, mega_spin) = create_spin_row(
-        "Mega-Poly radius (px)",
-        100.0,
-        500_000.0,
-        1000.0,
+    let (fade_start_row, fade_start_spin) = create_spin_row(
+        "Fade Start Radius (px)",
+        50.0,
+        5000.0,
+        50.0,
         0,
-        render_config.borrow().mega_poly_radius_px,
+        render_config.borrow().fade_start_radius_px,
+    );
+    let (fade_end_row, fade_end_spin) = create_spin_row(
+        "Fade End Radius (px)",
+        100.0,
+        10_000.0,
+        100.0,
+        0,
+        render_config.borrow().fade_end_radius_px,
     );
 
     cull_row.set_tooltip_text(Some(
@@ -417,14 +425,18 @@ fn build_ui(app: &Application) {
     seg_row.set_tooltip_text(Some(
         "Zwischenpunkte eines Strichs, die näher als dieser Pixel-Abstand beieinanderliegen, werden beim Zeichnen übersprungen.",
     ));
-    mega_row.set_tooltip_text(Some(
-        "Ab diesem Strich-Radius (in Pixeln) wechselt der Renderer von runden SDF-Kapseln auf exakte f64-Polygone.",
+    fade_start_row.set_tooltip_text(Some(
+        "Ab diesem Referenz-Radius (in Pixeln) beginnen übergroße Striche weich auszufaden.",
+    ));
+    fade_end_row.set_tooltip_text(Some(
+        "Ab diesem Referenz-Radius sind übergroße Striche komplett ausgefadet und kosten 0 GPU.",
     ));
 
     debug_panel.append(&cull_row);
     debug_panel.append(&dot_row);
     debug_panel.append(&seg_row);
-    debug_panel.append(&mega_row);
+    debug_panel.append(&fade_start_row);
+    debug_panel.append(&fade_end_row);
 
     let show_grid_check = CheckButton::with_label("Show Grid");
     show_grid_check.set_active(render_config.borrow().show_grid);
@@ -446,9 +458,9 @@ fn build_ui(app: &Application) {
     legend_label.set_markup(
         "<span size='small'>\
         <span foreground='#1a8c33'>■</span> <b>Grün:</b> SDF-Capsule (Voll)\n\
-        <span foreground='#eb6b0d'>■</span> <b>Orange:</b> Mega-Poly-Fallback\n\
+        <span foreground='#eb6b0d'>■</span> <b>Orange:</b> Fade-Zone / LOD\n\
         <span foreground='#2673f2'>■</span> <b>Blau:</b> DotHint (Winzig)\n\
-        <span foreground='#888888'>■</span> <b>Grau (Overview):</b> Culled\n\
+        <span foreground='#888888'>■</span> <b>Grau (Overview):</b> Culled / Out\n\
         <span foreground='#e62626'>■</span> <b>Rot:</b> Hauptkamera-Ausschnitt\
         </span>",
     );
@@ -485,8 +497,16 @@ fn build_ui(app: &Application) {
     {
         let rc = Rc::clone(&render_config);
         let qb = Rc::clone(&queue_both);
-        mega_spin.connect_value_changed(move |spin| {
-            rc.borrow_mut().mega_poly_radius_px = spin.value();
+        fade_start_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().fade_start_radius_px = spin.value();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        fade_end_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().fade_end_radius_px = spin.value();
             qb();
         });
     }
@@ -513,7 +533,8 @@ fn build_ui(app: &Application) {
         let cull_spin = cull_spin.clone();
         let dot_spin = dot_spin.clone();
         let seg_spin = seg_spin.clone();
-        let mega_spin = mega_spin.clone();
+        let fade_start_spin = fade_start_spin.clone();
+        let fade_end_spin = fade_end_spin.clone();
         let show_grid_check = show_grid_check.clone();
         let color_lod_check = color_lod_check.clone();
         let queue_both = Rc::clone(&queue_both);
@@ -527,7 +548,8 @@ fn build_ui(app: &Application) {
             cull_spin.set_value(def.cull_px);
             dot_spin.set_value(def.dot_hint_px);
             seg_spin.set_value(def.min_segment_px);
-            mega_spin.set_value(def.mega_poly_radius_px);
+            fade_start_spin.set_value(def.fade_start_radius_px);
+            fade_end_spin.set_value(def.fade_end_radius_px);
             show_grid_check.set_active(def.show_grid);
             color_lod_check.set_active(def.color_by_lod);
             queue_both();
