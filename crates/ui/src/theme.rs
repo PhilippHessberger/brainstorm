@@ -246,6 +246,14 @@ impl ThemeConfig {
                 border: 1px solid {border_subtle};
                 box-shadow: 0 4px 16px {shadow_color};
             }}
+            .floating-toolbar-editing {{
+                border: 2px dashed {ui_accent};
+            }}
+            .edit-drop-zone {{
+                border: 1px dashed {ui_accent};
+                border-radius: 8px;
+                padding: 4px 10px;
+            }}
             .floating-toolbar separator {{
                 background-color: {sep_color};
                 margin: 2px 3px;
@@ -454,6 +462,8 @@ mod tests {
             ".brainstorm-statusbar",
             ".brainstorm-debug-panel",
             ".floating-toolbar",
+            ".floating-toolbar-editing",
+            ".edit-drop-zone",
             ".floating-toolbar .tool-btn",
             ".floating-toolbar .drag-handle",
             ".swatch",
