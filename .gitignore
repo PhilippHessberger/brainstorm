@@ -8,8 +8,20 @@
 *.swp
 *~
 .DS_Store
+Thumbs.db
+desktop.ini
+
+# Windows Build-Artefakte / lokale Bundles
+*.exe
+*.pdb
+*.dll
+/dist/
 
 # Lokale Test-Boards & Datenbanken
 *.brainstorm
+*.brainstorm-wal
+*.brainstorm-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.db
