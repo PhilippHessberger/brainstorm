@@ -3,7 +3,9 @@
 mod theme;
 mod toolbar;
 
-use brainstorm_core::{Camera, CanvasState, MediaItem, MediaKind, StrokeColor, WorldPoint};
+use brainstorm_core::{
+    Camera, CanvasState, HistoryDelta, MediaItem, MediaKind, StrokeColor, WorldPoint,
+};
 use brainstorm_net::{
     BoardSnapshot, NetEvent, NetManager, NetMediaAsset, NetMediaItem, NetMessage, NetStroke,
     SessionRequestKind, DEFAULT_TCP_PORT,
@@ -19,6 +21,7 @@ use gtk4::{
     MenuButton, Orientation, Overlay, Popover, Separator, SpinButton,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use theme::ThemeConfig;
@@ -599,7 +602,69 @@ fn ensure_brainstorm_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-fn build_brainstorm_file_dialog(title: &str) -> gtk4::FileDialog {
+fn session_request_tooltip(kind: SessionRequestKind) -> &'static str {
+    match kind {
+        SessionRequestKind::ShareMine => {
+            "Dein aktuelles Board mit dieser Person teilen – sie übernimmt deinen Stand und ihr arbeitet gemeinsam weiter."
+        }
+        SessionRequestKind::NewShared => {
+            "Gemeinsam auf einem komplett neuen, leeren Board starten (beide Seiten starten leer)."
+        }
+        SessionRequestKind::JoinTheirs => {
+            "Anfragen, dem aktuellen Board dieser Person beizutreten – du übernimmst ihren Stand und ihr arbeitet gemeinsam weiter."
+        }
+    }
+}
+
+fn build_delta_messages(
+    state: &CanvasState,
+    delta: HistoryDelta,
+    synced_asset_ids: &mut HashSet<u64>,
+) -> Vec<NetMessage> {
+    match delta {
+        HistoryDelta::AddStrokes(strokes) => strokes
+            .iter()
+            .map(|s| NetMessage::StrokeAdded(NetStroke::from(s)))
+            .collect(),
+        HistoryDelta::RemoveStrokes(ids) => {
+            if ids.is_empty() {
+                Vec::new()
+            } else {
+                vec![NetMessage::StrokesRemoved(ids)]
+            }
+        }
+        HistoryDelta::AddMediaItems(items) => {
+            let mut msgs = Vec::new();
+            for item in &items {
+                if synced_asset_ids.insert(item.asset_id) {
+                    if let Some(asset) = state.media_asset(item.asset_id) {
+                        msgs.push(NetMessage::MediaAssetAdded(NetMediaAsset::from(asset)));
+                    }
+                }
+            }
+            let net_items: Vec<NetMediaItem> = items.iter().map(NetMediaItem::from).collect();
+            if !net_items.is_empty() {
+                msgs.push(NetMessage::MediaItemsAdded(net_items));
+            }
+            msgs
+        }
+        HistoryDelta::RemoveMediaItems(ids) => {
+            ids.into_iter().map(NetMessage::MediaRemoved).collect()
+        }
+        HistoryDelta::TransformMedia(item) => {
+            vec![NetMessage::MediaTransformed(NetMediaItem::from(&item))]
+        }
+        HistoryDelta::ClearAll => vec![NetMessage::BoardCleared],
+        HistoryDelta::RestoreAll => {
+            for asset in state.media_assets() {
+                synced_asset_ids.insert(asset.id);
+            }
+            vec![NetMessage::BoardSnapshot(BoardSnapshot::from_canvas(state))]
+        }
+    }
+}
+
+fn build_brainstorm_file_dialog(title: &str, current_file: Option<&Path>) -> gtk4::FileDialog {
     let filter = gtk4::FileFilter::new();
     filter.set_name(Some("Brainstorm Boards (*.brainstorm)"));
     filter.add_pattern("*.brainstorm");
@@ -607,12 +672,23 @@ fn build_brainstorm_file_dialog(title: &str) -> gtk4::FileDialog {
     let filters = gio::ListStore::new::<gtk4::FileFilter>();
     filters.append(&filter);
 
-    gtk4::FileDialog::builder()
+    let dialog = gtk4::FileDialog::builder()
         .title(title)
         .filters(&filters)
         .default_filter(&filter)
         .modal(true)
-        .build()
+        .build();
+
+    if let Some(parent) = current_file
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        dialog.set_initial_folder(Some(&gio::File::for_path(parent)));
+    } else if let Some(docs_dir) = glib::user_special_dir(glib::UserDirectory::Documents) {
+        dialog.set_initial_folder(Some(&gio::File::for_path(docs_dir)));
+    }
+
+    dialog
 }
 
 fn build_media_file_dialog() -> gtk4::FileDialog {
@@ -790,6 +866,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let render_config = Rc::new(RefCell::new(initial_rc));
     let overview_camera = Rc::new(RefCell::new(Camera::default()));
     let current_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(initial_path.clone()));
+    let is_dirty: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let joined_remote_session: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let closing_confirmed: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let close_dialog_open: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let synced_asset_ids: Rc<RefCell<HashSet<u64>>> = Rc::new(RefCell::new(HashSet::new()));
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -1450,10 +1531,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let is_dirty = Rc::clone(&is_dirty);
         btn_10k.connect_clicked(move |_| {
             canvas_state
                 .borrow_mut()
                 .generate_stress_test_strokes(10_000);
+            is_dirty.set(true);
             let state = canvas_state.borrow();
             let zoom = state.camera.zoom;
             let strokes_count = state.stroke_count();
@@ -1471,10 +1554,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let is_dirty = Rc::clone(&is_dirty);
         btn_50k.connect_clicked(move |_| {
             canvas_state
                 .borrow_mut()
                 .generate_stress_test_strokes(50_000);
+            is_dirty.set(true);
             let state = canvas_state.borrow();
             let zoom = state.camera.zoom;
             let strokes_count = state.stroke_count();
@@ -1689,8 +1774,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
         let status_label = status_label.clone();
         let queue_both = Rc::clone(&queue_both);
+        let synced_asset_ids = Rc::clone(&synced_asset_ids);
         Rc::new(move |status_msg: &str| {
             net_connected_state.set(false);
+            synced_asset_ids.borrow_mut().clear();
             net_status_label.set_text("Nicht verbunden");
             disconnect_btn.set_visible(false);
             if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
@@ -1723,15 +1810,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    {
-        let net_manager = Rc::clone(&net_manager);
-        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
-        disconnect_btn.connect_clicked(move |_| {
-            net_manager.disconnect();
-            reset_net_ui_disconnected("LAN-Verbindung getrennt");
-        });
-    }
-
     net_box.append(&Separator::new(Orientation::Horizontal));
 
     let peers_title = Label::new(Some("Gefundene Nutzer im LAN"));
@@ -1759,6 +1837,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         ("Beitreten", SessionRequestKind::JoinTheirs),
     ] {
         let btn = Button::with_label(btn_label);
+        btn.set_tooltip_text(Some(session_request_tooltip(kind)));
         let ip_entry = ip_entry.clone();
         let net_manager = Rc::clone(&net_manager);
         let status_label = status_label.clone();
@@ -1807,6 +1886,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     ("Beitreten", SessionRequestKind::JoinTheirs),
                 ] {
                     let btn = Button::with_label(btn_label);
+                    btn.set_tooltip_text(Some(session_request_tooltip(kind)));
                     let net_manager = Rc::clone(&net_manager);
                     let status_label = status_label.clone();
                     let tcp_addr = peer.tcp_addr;
@@ -1852,16 +1932,27 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let canvas_state = Rc::clone(&canvas_state);
         let net_manager = Rc::clone(&net_manager);
         let clear_local_board_for_session = Rc::clone(&clear_local_board_for_session);
+        let synced_asset_ids = Rc::clone(&synced_asset_ids);
+        let is_dirty = Rc::clone(&is_dirty);
         accept_btn.connect_clicked(move |_| {
             incoming_banner.set_visible(false);
             let kind = pending_request_kind.take();
             match kind {
                 Some(SessionRequestKind::JoinTheirs) => {
-                    let snap = BoardSnapshot::from_canvas(&canvas_state.borrow());
+                    let snap = {
+                        let state = canvas_state.borrow();
+                        let mut synced = synced_asset_ids.borrow_mut();
+                        synced.clear();
+                        for asset in state.media_assets() {
+                            synced.insert(asset.id);
+                        }
+                        BoardSnapshot::from_canvas(&state)
+                    };
                     net_manager.respond_to_request(true, Some(snap));
                 }
                 Some(SessionRequestKind::NewShared) => {
                     clear_local_board_for_session();
+                    is_dirty.set(false);
                     net_manager.respond_to_request(true, None);
                 }
                 Some(SessionRequestKind::ShareMine) | None => {
@@ -1882,11 +1973,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         });
     }
 
-    let save_to_path = {
+    let save_to_path_returning: Rc<dyn Fn(PathBuf) -> bool> = {
         let canvas_state = Rc::clone(&canvas_state);
         let current_file = Rc::clone(&current_file);
         let window = window.clone();
         let status_label = status_label.clone();
+        let is_dirty = Rc::clone(&is_dirty);
         Rc::new(move |path: PathBuf| {
             let state = canvas_state.borrow();
             let res = brainstorm_core::storage::save_board(&path, &state);
@@ -1897,42 +1989,53 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             match res {
                 Ok(()) => {
                     *current_file.borrow_mut() = Some(path.clone());
+                    is_dirty.set(false);
                     update_window_title(&window, Some(&path));
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
                     status_label.set_text(&format!(
                         "Gespeichert: {name} | Zoom: {} | Strokes: {stroke_count}",
                         format_zoom(zoom)
                     ));
+                    true
                 }
                 Err(err) => {
                     status_label.set_text(&format!("Fehler beim Speichern: {err}"));
+                    false
                 }
             }
         })
     };
 
-    let perform_save_as = {
+    type SaveDoneCallback = Box<dyn FnOnce()>;
+    let perform_save_as_then: Rc<dyn Fn(Option<SaveDoneCallback>)> = {
         let current_file = Rc::clone(&current_file);
         let window = window.clone();
         let status_label = status_label.clone();
-        let save_to_path = Rc::clone(&save_to_path);
-        Rc::new(move || {
-            let dialog = build_brainstorm_file_dialog("Board speichern unter");
-            if let Some(ref existing) = *current_file.borrow() {
+        let save_to_path_returning = Rc::clone(&save_to_path_returning);
+        Rc::new(move |on_saved: Option<SaveDoneCallback>| {
+            let current_path = current_file.borrow().clone();
+            let dialog =
+                build_brainstorm_file_dialog("Board speichern unter", current_path.as_deref());
+            if let Some(ref existing) = current_path {
                 dialog.set_initial_file(Some(&gio::File::for_path(existing)));
             } else {
                 dialog.set_initial_name(Some("untitled.brainstorm"));
             }
 
             let status_label = status_label.clone();
-            let save_to_path = Rc::clone(&save_to_path);
+            let save_to_path_returning = Rc::clone(&save_to_path_returning);
+            let on_saved_cell = Rc::new(RefCell::new(on_saved));
             dialog.save(
                 Some(&window),
                 gio::Cancellable::NONE,
                 move |res| match res {
                     Ok(file) => {
                         if let Some(path) = file.path() {
-                            save_to_path(ensure_brainstorm_extension(path));
+                            if save_to_path_returning(ensure_brainstorm_extension(path)) {
+                                if let Some(cb) = on_saved_cell.borrow_mut().take() {
+                                    cb();
+                                }
+                            }
                         } else {
                             status_label.set_text(
                                 "Fehler beim Speichern: Ausgewählter Pfad ist nicht lokal",
@@ -1949,19 +2052,76 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
+    let perform_save_as = {
+        let perform_save_as_then = Rc::clone(&perform_save_as_then);
+        Rc::new(move || {
+            perform_save_as_then(None);
+        })
+    };
+
     let perform_save = {
         let current_file = Rc::clone(&current_file);
-        let save_to_path = Rc::clone(&save_to_path);
+        let save_to_path_returning = Rc::clone(&save_to_path_returning);
         let perform_save_as = Rc::clone(&perform_save_as);
         Rc::new(move || {
             let existing = current_file.borrow().clone();
             if let Some(path) = existing {
-                save_to_path(path);
+                let _ = save_to_path_returning(path);
             } else {
                 perform_save_as();
             }
         })
     };
+
+    let maybe_prompt_save_after_disconnect: Rc<dyn Fn()> = {
+        let joined_remote_session = Rc::clone(&joined_remote_session);
+        let canvas_state = Rc::clone(&canvas_state);
+        let window = window.clone();
+        let perform_save_as = Rc::clone(&perform_save_as);
+        let is_dirty = Rc::clone(&is_dirty);
+        Rc::new(move || {
+            if !joined_remote_session.replace(false) {
+                return;
+            }
+            let has_content = {
+                let state = canvas_state.borrow();
+                state.stroke_count() > 0 || !state.media_items().is_empty()
+            };
+            if !has_content {
+                return;
+            }
+            let dialog = gtk4::AlertDialog::builder()
+                .message("Session beendet – Board speichern?")
+                .detail("Die Verbindung zur gemeinsamen Session wurde getrennt. Möchtest du das Board lokal speichern?")
+                .buttons(["Verwerfen", "Speichern"])
+                .cancel_button(0)
+                .default_button(1)
+                .modal(true)
+                .build();
+            let perform_save_as = Rc::clone(&perform_save_as);
+            let is_dirty = Rc::clone(&is_dirty);
+            dialog.choose(
+                Some(&window),
+                gio::Cancellable::NONE,
+                move |res| match res {
+                    Ok(1) => perform_save_as(),
+                    Ok(0) => is_dirty.set(false),
+                    _ => {}
+                },
+            );
+        })
+    };
+
+    {
+        let net_manager = Rc::clone(&net_manager);
+        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
+        let maybe_prompt_save_after_disconnect = Rc::clone(&maybe_prompt_save_after_disconnect);
+        disconnect_btn.connect_clicked(move |_| {
+            net_manager.disconnect();
+            reset_net_ui_disconnected("LAN-Verbindung getrennt");
+            maybe_prompt_save_after_disconnect();
+        });
+    }
 
     let load_board_from_path = {
         let canvas_state = Rc::clone(&canvas_state);
@@ -1975,6 +2135,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let pdf_worker = Rc::clone(&pdf_worker);
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
+        let is_dirty = Rc::clone(&is_dirty);
         Rc::new(
             move |path: &Path| match brainstorm_core::storage::load_board(path) {
                 Ok(mut loaded) => {
@@ -1986,6 +2147,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let stroke_count = loaded.stroke_count();
                     *canvas_state.borrow_mut() = loaded;
                     *current_file.borrow_mut() = Some(path.to_path_buf());
+                    is_dirty.set(false);
                     clear_all_textures();
                     update_window_title(&window, Some(path));
                     sync_history_buttons();
@@ -2009,8 +2171,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let load_board_from_path = Rc::clone(&load_board_from_path);
         Rc::new(move || {
-            let dialog = build_brainstorm_file_dialog("Board öffnen");
-            if let Some(ref existing) = *current_file.borrow() {
+            let current_path = current_file.borrow().clone();
+            let dialog = build_brainstorm_file_dialog("Board öffnen", current_path.as_deref());
+            if let Some(ref existing) = current_path {
                 dialog.set_initial_file(Some(&gio::File::for_path(existing)));
             }
 
@@ -2046,6 +2209,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let status_label = status_label.clone();
         let load_board_from_path = Rc::clone(&load_board_from_path);
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
+        let synced_asset_ids = Rc::clone(&synced_asset_ids);
         Rc::new(move |path: &Path, target_world: WorldPoint| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Datei");
             let ext = path
@@ -2110,6 +2275,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         };
                         if net_manager.is_connected() {
                             if let Some(asset) = net_asset {
+                                synced_asset_ids.borrow_mut().insert(asset.id);
                                 net_manager.send_message(NetMessage::MediaAssetAdded(asset));
                             }
                             if !net_items.is_empty() {
@@ -2117,6 +2283,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             }
                         }
 
+                        is_dirty.set(true);
                         sync_history_buttons();
                         queue_both();
                         status_label.set_text(&format!(
@@ -2172,6 +2339,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             };
                             if net_manager.is_connected() {
                                 if let Some(asset) = net_asset {
+                                    synced_asset_ids.borrow_mut().insert(asset.id);
                                     net_manager.send_message(NetMessage::MediaAssetAdded(asset));
                                 }
                                 if !net_items.is_empty() {
@@ -2180,6 +2348,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 }
                             }
 
+                            is_dirty.set(true);
                             sync_history_buttons();
                             queue_both();
                             status_label.set_text(&format!(
@@ -2234,7 +2403,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    let perform_undo = {
+    let apply_history_step: Rc<dyn Fn(bool)> = {
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
@@ -2242,74 +2411,55 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
         let net_manager = Rc::clone(&net_manager);
-        Rc::new(move || {
+        let is_dirty = Rc::clone(&is_dirty);
+        let synced_asset_ids = Rc::clone(&synced_asset_ids);
+        Rc::new(move |is_redo: bool| {
             let mut state = canvas_state.borrow_mut();
-            if state.undo() {
-                if let Some(id) = selected_media_id.get() {
-                    if state.media_item(id).is_none() {
-                        selected_media_id.set(None);
-                    }
+            let delta = if is_redo {
+                state.redo_with_delta()
+            } else {
+                state.undo_with_delta()
+            };
+            let Some(delta) = delta else {
+                return;
+            };
+            is_dirty.set(true);
+            if let Some(id) = selected_media_id.get() {
+                if state.media_item(id).is_none() {
+                    selected_media_id.set(None);
                 }
-                *transform_drag.borrow_mut() = None;
-                let zoom = state.camera.zoom;
-                let stroke_count = state.stroke_count();
-                let snap = if net_manager.is_connected() {
-                    Some(BoardSnapshot::from_canvas(&state))
-                } else {
-                    None
-                };
-                drop(state);
-                if let Some(snap) = snap {
-                    net_manager.send_message(NetMessage::BoardSnapshot(snap));
-                }
-                sync_history_buttons();
-                queue_both();
-                status_label.set_text(&format!(
-                    "Source: Undo | Pressure: 0.00 | Zoom: {} | Strokes: {}",
-                    format_zoom(zoom),
-                    stroke_count
-                ));
             }
+            *transform_drag.borrow_mut() = None;
+            let zoom = state.camera.zoom;
+            let stroke_count = state.stroke_count();
+            let messages = if net_manager.is_connected() {
+                build_delta_messages(&state, delta, &mut synced_asset_ids.borrow_mut())
+            } else {
+                Vec::new()
+            };
+            drop(state);
+            for msg in messages {
+                net_manager.send_message(msg);
+            }
+            sync_history_buttons();
+            queue_both();
+            let source_label = if is_redo { "Redo" } else { "Undo" };
+            status_label.set_text(&format!(
+                "Source: {source_label} | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                format_zoom(zoom),
+                stroke_count
+            ));
         })
     };
 
+    let perform_undo = {
+        let apply_history_step = Rc::clone(&apply_history_step);
+        Rc::new(move || apply_history_step(false))
+    };
+
     let perform_redo = {
-        let canvas_state = Rc::clone(&canvas_state);
-        let queue_both = Rc::clone(&queue_both);
-        let sync_history_buttons = Rc::clone(&sync_history_buttons);
-        let status_label = status_label.clone();
-        let selected_media_id = Rc::clone(&selected_media_id);
-        let transform_drag = Rc::clone(&transform_drag);
-        let net_manager = Rc::clone(&net_manager);
-        Rc::new(move || {
-            let mut state = canvas_state.borrow_mut();
-            if state.redo() {
-                if let Some(id) = selected_media_id.get() {
-                    if state.media_item(id).is_none() {
-                        selected_media_id.set(None);
-                    }
-                }
-                *transform_drag.borrow_mut() = None;
-                let zoom = state.camera.zoom;
-                let stroke_count = state.stroke_count();
-                let snap = if net_manager.is_connected() {
-                    Some(BoardSnapshot::from_canvas(&state))
-                } else {
-                    None
-                };
-                drop(state);
-                if let Some(snap) = snap {
-                    net_manager.send_message(NetMessage::BoardSnapshot(snap));
-                }
-                sync_history_buttons();
-                queue_both();
-                status_label.set_text(&format!(
-                    "Source: Redo | Pressure: 0.00 | Zoom: {} | Strokes: {}",
-                    format_zoom(zoom),
-                    stroke_count
-                ));
-            }
-        })
+        let apply_history_step = Rc::clone(&apply_history_step);
+        Rc::new(move || apply_history_step(true))
     };
 
     // Clear action (with AlertDialog confirmation)
@@ -2323,6 +2473,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
         Rc::new(move || {
             let dialog = gtk4::AlertDialog::builder()
                 .message("Alles löschen?")
@@ -2341,13 +2492,18 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let selected_media_id = Rc::clone(&selected_media_id);
             let transform_drag = Rc::clone(&transform_drag);
             let net_manager = Rc::clone(&net_manager);
+            let is_dirty = Rc::clone(&is_dirty);
             dialog.choose(Some(&window), gio::Cancellable::NONE, move |res| {
                 if matches!(res, Ok(1)) {
                     pdf_worker.clear_in_flight();
                     selected_media_id.set(None);
                     *transform_drag.borrow_mut() = None;
                     let mut state = canvas_state.borrow_mut();
+                    let had_content = state.stroke_count() > 0 || !state.media_items().is_empty();
                     state.clear();
+                    if had_content {
+                        is_dirty.set(true);
+                    }
                     let zoom = state.camera.zoom;
                     let stroke_count = state.stroke_count();
                     drop(state);
@@ -3300,6 +3456,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let queue_both = Rc::clone(&queue_both);
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
         Rc::new(move || {
             let Some(drag_state) = transform_drag.borrow_mut().take() else {
                 return;
@@ -3313,6 +3470,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         None
                     };
                     state.record_media_transform_undo(drag_state.before, after);
+                    is_dirty.set(true);
                     drop(state);
                     if let Some(item) = net_item {
                         net_manager.send_message(NetMessage::MediaTransformed(item));
@@ -3542,6 +3700,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let update_select_interaction = Rc::clone(&update_select_interaction);
         let end_select_interaction = Rc::clone(&end_select_interaction);
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
 
         stylus.connect_up(move |gesture, x, y| {
             stylus_active.set(false);
@@ -3567,8 +3726,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
             if stylus_erasing.get() {
                 let ids = canvas_state.borrow_mut().end_erase_returning();
-                if !ids.is_empty() && net_manager.is_connected() {
-                    net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                if !ids.is_empty() {
+                    is_dirty.set(true);
+                    if net_manager.is_connected() {
+                        net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                    }
                 }
                 stylus_erasing.set(false);
                 sync_history_buttons();
@@ -3585,6 +3747,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let mut c = canvas_state.borrow_mut();
                     c.append_point(world_pt, pressure);
                     if let Some(stroke) = c.end_stroke_returning() {
+                        is_dirty.set(true);
                         if net_manager.is_connected() {
                             net_manager
                                 .send_message(NetMessage::StrokeAdded(NetStroke::from(&stroke)));
@@ -3793,6 +3956,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let update_select_interaction = Rc::clone(&update_select_interaction);
         let end_select_interaction = Rc::clone(&end_select_interaction);
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
 
         drag.connect_drag_end(move |gesture, offset_x, offset_y| {
             if stylus_active.get() || !is_pointer_fallback(gesture) {
@@ -3812,8 +3976,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     drag_selecting.set(false);
                 } else if drag_erasing.get() {
                     let ids = canvas_state.borrow_mut().end_erase_returning();
-                    if !ids.is_empty() && net_manager.is_connected() {
-                        net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                    if !ids.is_empty() {
+                        is_dirty.set(true);
+                        if net_manager.is_connected() {
+                            net_manager.send_message(NetMessage::StrokesRemoved(ids));
+                        }
                     }
                     drag_erasing.set(false);
                     sync_history_buttons();
@@ -3844,6 +4011,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         let mut c = canvas_state.borrow_mut();
                         c.append_point(world_pt, 0.5);
                         if let Some(stroke) = c.end_stroke_returning() {
+                            is_dirty.set(true);
                             if net_manager.is_connected() {
                                 net_manager.send_message(NetMessage::StrokeAdded(NetStroke::from(
                                     &stroke,
@@ -4076,6 +4244,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let net_manager = Rc::clone(&net_manager);
+        let is_dirty = Rc::clone(&is_dirty);
 
         key_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
             if keyval == gdk::Key::Shift_L || keyval == gdk::Key::Shift_R {
@@ -4157,6 +4326,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     selected_media_id.set(None);
                     *transform_drag.borrow_mut() = None;
                     if removed {
+                        is_dirty.set(true);
                         if net_manager.is_connected() {
                             net_manager.send_message(NetMessage::MediaRemoved(id));
                         }
@@ -4268,6 +4438,73 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     // Lightweight timer polling asynchronous PDF renders and uploading textures to GPU
     let window_alive = Rc::new(Cell::new(true));
     {
+        let is_dirty = Rc::clone(&is_dirty);
+        let closing_confirmed = Rc::clone(&closing_confirmed);
+        let close_dialog_open = Rc::clone(&close_dialog_open);
+        let current_file = Rc::clone(&current_file);
+        let save_to_path_returning = Rc::clone(&save_to_path_returning);
+        let perform_save_as_then = Rc::clone(&perform_save_as_then);
+        window.connect_close_request(move |win| {
+            if !is_dirty.get() || closing_confirmed.get() {
+                return glib::Propagation::Proceed;
+            }
+            if close_dialog_open.get() {
+                return glib::Propagation::Stop;
+            }
+            close_dialog_open.set(true);
+
+            let dialog = gtk4::AlertDialog::builder()
+                .message("Ungespeicherte Änderungen")
+                .detail("Möchtest du deine Änderungen vor dem Schließen speichern?")
+                .buttons(["Abbrechen", "Verwerfen", "Speichern"])
+                .cancel_button(0)
+                .default_button(2)
+                .modal(true)
+                .build();
+
+            let is_dirty = Rc::clone(&is_dirty);
+            let closing_confirmed = Rc::clone(&closing_confirmed);
+            let close_dialog_open = Rc::clone(&close_dialog_open);
+            let current_file = Rc::clone(&current_file);
+            let save_to_path_returning = Rc::clone(&save_to_path_returning);
+            let perform_save_as_then = Rc::clone(&perform_save_as_then);
+            let parent_win = win.clone();
+            let win = win.clone();
+            dialog.choose(Some(&parent_win), gio::Cancellable::NONE, move |res| {
+                close_dialog_open.set(false);
+                match res {
+                    Ok(1) => {
+                        is_dirty.set(false);
+                        closing_confirmed.set(true);
+                        win.close();
+                    }
+                    Ok(2) => {
+                        let existing = current_file.borrow().clone();
+                        if let Some(path) = existing {
+                            if save_to_path_returning(path) {
+                                is_dirty.set(false);
+                                closing_confirmed.set(true);
+                                win.close();
+                            }
+                        } else {
+                            let is_dirty = Rc::clone(&is_dirty);
+                            let closing_confirmed = Rc::clone(&closing_confirmed);
+                            let win = win.clone();
+                            perform_save_as_then(Some(Box::new(move || {
+                                is_dirty.set(false);
+                                closing_confirmed.set(true);
+                                win.close();
+                            })));
+                        }
+                    }
+                    _ => {}
+                }
+            });
+
+            glib::Propagation::Stop
+        });
+    }
+    {
         let window_alive = Rc::clone(&window_alive);
         window.connect_destroy(move |_| {
             window_alive.set(false);
@@ -4297,6 +4534,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let transform_drag = Rc::clone(&transform_drag);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let current_file = Rc::clone(&current_file);
+        let window = window.clone();
+        let is_dirty = Rc::clone(&is_dirty);
+        let joined_remote_session = Rc::clone(&joined_remote_session);
+        let synced_asset_ids = Rc::clone(&synced_asset_ids);
+        let maybe_prompt_save_after_disconnect = Rc::clone(&maybe_prompt_save_after_disconnect);
         let mut peer_refresh_ticks: u32 = 0;
 
         glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
@@ -4359,10 +4602,25 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     } => {
                         if clear_local {
                             clear_local_board_for_session();
+                            *current_file.borrow_mut() = None;
+                            update_window_title(&window, None);
+                            is_dirty.set(false);
                         }
                         if send_snapshot {
-                            let snap = BoardSnapshot::from_canvas(&canvas_state.borrow());
+                            let snap = {
+                                let state = canvas_state.borrow();
+                                let mut synced = synced_asset_ids.borrow_mut();
+                                synced.clear();
+                                for asset in state.media_assets() {
+                                    synced.insert(asset.id);
+                                }
+                                BoardSnapshot::from_canvas(&state)
+                            };
                             net_manager.send_message(NetMessage::BoardSnapshot(snap));
+                            joined_remote_session.set(false);
+                        } else {
+                            joined_remote_session
+                                .set(clear_local && current_file.borrow().is_none());
                         }
                         net_connected_state.set(true);
                         net_status_label.set_text(&format!("Verbunden mit {peer_name} (Live)"));
@@ -4378,7 +4636,15 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             let cam = canvas_state.borrow().camera;
                             let mut next = snap.into_canvas(cam);
                             next.set_peer_id_prefix(net_manager.local_peer_id());
+                            {
+                                let mut synced = synced_asset_ids.borrow_mut();
+                                synced.clear();
+                                for asset in next.media_assets() {
+                                    synced.insert(asset.id);
+                                }
+                            }
                             *canvas_state.borrow_mut() = next;
+                            is_dirty.set(false);
                             clear_all_textures();
                             pdf_worker.clear_in_flight();
                             selected_media_id.set(None);
@@ -4397,6 +4663,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             queue_both();
                         }
                         NetMessage::MediaAssetAdded(na) => {
+                            synced_asset_ids.borrow_mut().insert(na.id);
                             canvas_state
                                 .borrow_mut()
                                 .apply_remote_media_asset(na.into_core());
@@ -4432,11 +4699,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         }
                         NetMessage::Disconnect => {
                             reset_net_ui_disconnected("Partner hat die Verbindung getrennt");
+                            maybe_prompt_save_after_disconnect();
                         }
                         NetMessage::SessionRequest { .. } | NetMessage::SessionResponse { .. } => {}
                     },
                     NetEvent::PeerDisconnected { reason } => {
                         reset_net_ui_disconnected(&format!("Verbindung beendet: {reason}"));
+                        maybe_prompt_save_after_disconnect();
                     }
                     NetEvent::Error(err) => {
                         status_label.set_text(&format!("Netzwerk-Fehler: {err}"));

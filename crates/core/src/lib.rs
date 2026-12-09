@@ -417,6 +417,17 @@ impl MediaItem {
 }
 
 #[derive(Debug, Clone)]
+pub enum HistoryDelta {
+    AddStrokes(Vec<Stroke>),
+    RemoveStrokes(Vec<u64>),
+    AddMediaItems(Vec<MediaItem>),
+    RemoveMediaItems(Vec<u64>),
+    TransformMedia(MediaItem),
+    ClearAll,
+    RestoreAll,
+}
+
+#[derive(Debug, Clone)]
 enum UndoAction {
     AddStroke(Stroke),
     EraseStrokes(Vec<Stroke>),
@@ -905,34 +916,46 @@ impl CanvasState {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(action) = self.undo_stack.pop() else {
-            return false;
-        };
-        match action {
+        self.undo_with_delta().is_some()
+    }
+
+    pub fn undo_with_delta(&mut self) -> Option<HistoryDelta> {
+        let action = self.undo_stack.pop()?;
+        let delta = match action {
             UndoAction::AddStroke(stroke) => {
-                self.remove_stroke(stroke.id);
+                let id = stroke.id;
+                self.remove_stroke(id);
                 self.redo_stack.push(UndoAction::AddStroke(stroke));
+                HistoryDelta::RemoveStrokes(vec![id])
             }
             UndoAction::EraseStrokes(strokes) => {
                 for s in &strokes {
                     self.insert_stroke_with_id(s.clone());
                 }
+                let delta = HistoryDelta::AddStrokes(strokes.clone());
                 self.redo_stack.push(UndoAction::EraseStrokes(strokes));
+                delta
             }
             UndoAction::AddMediaItems(items) => {
+                let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
                 self.remove_media_items(&items);
                 self.redo_stack.push(UndoAction::AddMediaItems(items));
+                HistoryDelta::RemoveMediaItems(ids)
             }
             UndoAction::TransformMedia { before, after } => {
                 if let Some(item) = self.media_item_mut(after.id) {
                     *item = before.clone();
                 }
+                let delta = HistoryDelta::TransformMedia(before.clone());
                 self.redo_stack
                     .push(UndoAction::TransformMedia { before, after });
+                delta
             }
             UndoAction::RemoveMediaItem(item) => {
                 self.restore_media_items(std::slice::from_ref(&item));
+                let delta = HistoryDelta::AddMediaItems(vec![item.clone()]);
                 self.redo_stack.push(UndoAction::RemoveMediaItem(item));
+                delta
             }
             UndoAction::Clear {
                 strokes,
@@ -946,40 +969,53 @@ impl CanvasState {
                     strokes,
                     media_items,
                 });
+                HistoryDelta::RestoreAll
             }
-        }
-        true
+        };
+        Some(delta)
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(action) = self.redo_stack.pop() else {
-            return false;
-        };
-        match action {
+        self.redo_with_delta().is_some()
+    }
+
+    pub fn redo_with_delta(&mut self) -> Option<HistoryDelta> {
+        let action = self.redo_stack.pop()?;
+        let delta = match action {
             UndoAction::AddStroke(stroke) => {
                 self.insert_stroke_with_id(stroke.clone());
+                let delta = HistoryDelta::AddStrokes(vec![stroke.clone()]);
                 self.undo_stack.push(UndoAction::AddStroke(stroke));
+                delta
             }
             UndoAction::EraseStrokes(strokes) => {
+                let ids: Vec<u64> = strokes.iter().map(|s| s.id).collect();
                 for s in &strokes {
                     self.remove_stroke(s.id);
                 }
                 self.undo_stack.push(UndoAction::EraseStrokes(strokes));
+                HistoryDelta::RemoveStrokes(ids)
             }
             UndoAction::AddMediaItems(items) => {
                 self.restore_media_items(&items);
+                let delta = HistoryDelta::AddMediaItems(items.clone());
                 self.undo_stack.push(UndoAction::AddMediaItems(items));
+                delta
             }
             UndoAction::TransformMedia { before, after } => {
                 if let Some(item) = self.media_item_mut(before.id) {
                     *item = after.clone();
                 }
+                let delta = HistoryDelta::TransformMedia(after.clone());
                 self.undo_stack
                     .push(UndoAction::TransformMedia { before, after });
+                delta
             }
             UndoAction::RemoveMediaItem(item) => {
+                let id = item.id;
                 self.remove_media_items(std::slice::from_ref(&item));
                 self.undo_stack.push(UndoAction::RemoveMediaItem(item));
+                HistoryDelta::RemoveMediaItems(vec![id])
             }
             UndoAction::Clear {
                 strokes,
@@ -993,9 +1029,10 @@ impl CanvasState {
                     strokes,
                     media_items,
                 });
+                HistoryDelta::ClearAll
             }
-        }
-        true
+        };
+        Some(delta)
     }
 
     pub fn query_viewport(&self, viewport: BBox) -> impl Iterator<Item = &Stroke> {
@@ -1698,5 +1735,113 @@ mod tests {
         assert_eq!(alice.stroke_count(), 0);
         assert!(alice.media_items().is_empty());
         assert!(alice.can_undo());
+    }
+
+    #[test]
+    fn test_undo_redo_with_delta_variants() {
+        let mut state = CanvasState::new();
+        assert!(state.undo_with_delta().is_none());
+        assert!(state.redo_with_delta().is_none());
+
+        // Add stroke
+        state.begin_stroke(3.0, WorldPoint::new(0.0, 0.0), 0.5);
+        state.append_point(WorldPoint::new(10.0, 10.0), 0.6);
+        let s1 = state.end_stroke_returning().unwrap();
+
+        match state.undo_with_delta() {
+            Some(HistoryDelta::RemoveStrokes(ids)) => assert_eq!(ids, vec![s1.id]),
+            other => panic!("unexpected undo delta: {other:?}"),
+        }
+        match state.redo_with_delta() {
+            Some(HistoryDelta::AddStrokes(strokes)) => {
+                assert_eq!(strokes.len(), 1);
+                assert_eq!(strokes[0].id, s1.id);
+            }
+            other => panic!("unexpected redo delta: {other:?}"),
+        }
+
+        // Erase stroke
+        state.begin_erase();
+        assert_eq!(state.erase_at(WorldPoint::new(5.0, 5.0), 5.0), 1);
+        state.end_erase();
+
+        match state.undo_with_delta() {
+            Some(HistoryDelta::AddStrokes(strokes)) => {
+                assert_eq!(strokes.len(), 1);
+                assert_eq!(strokes[0].id, s1.id);
+            }
+            other => panic!("unexpected undo delta: {other:?}"),
+        }
+        match state.redo_with_delta() {
+            Some(HistoryDelta::RemoveStrokes(ids)) => assert_eq!(ids, vec![s1.id]),
+            other => panic!("unexpected redo delta: {other:?}"),
+        }
+        // Bring stroke back for clear test
+        assert!(state.undo());
+
+        // Media add, transform, remove
+        let asset_id = state.add_media_asset("image/png".to_string(), vec![1, 2, 3]);
+        let item_ids = state.add_media_items_with_undo(vec![(
+            asset_id,
+            MediaKind::Image,
+            0.0,
+            0.0,
+            100.0,
+            80.0,
+        )]);
+        let item_id = item_ids[0];
+
+        match state.undo_with_delta() {
+            Some(HistoryDelta::RemoveMediaItems(ids)) => assert_eq!(ids, vec![item_id]),
+            other => panic!("unexpected undo delta: {other:?}"),
+        }
+        match state.redo_with_delta() {
+            Some(HistoryDelta::AddMediaItems(items)) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, item_id);
+            }
+            other => panic!("unexpected redo delta: {other:?}"),
+        }
+
+        let before = state.media_item(item_id).unwrap().clone();
+        if let Some(m) = state.media_item_mut(item_id) {
+            m.x = 50.0;
+        }
+        let after = state.media_item(item_id).unwrap().clone();
+        state.record_media_transform_undo(before.clone(), after.clone());
+
+        match state.undo_with_delta() {
+            Some(HistoryDelta::TransformMedia(item)) => assert_eq!(item, before),
+            other => panic!("unexpected undo delta: {other:?}"),
+        }
+        match state.redo_with_delta() {
+            Some(HistoryDelta::TransformMedia(item)) => assert_eq!(item, after),
+            other => panic!("unexpected redo delta: {other:?}"),
+        }
+
+        assert!(state.remove_media_item_with_undo(item_id));
+        match state.undo_with_delta() {
+            Some(HistoryDelta::AddMediaItems(items)) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, item_id);
+            }
+            other => panic!("unexpected undo delta: {other:?}"),
+        }
+        match state.redo_with_delta() {
+            Some(HistoryDelta::RemoveMediaItems(ids)) => assert_eq!(ids, vec![item_id]),
+            other => panic!("unexpected redo delta: {other:?}"),
+        }
+        assert!(state.undo());
+
+        // Clear
+        state.clear();
+        assert!(matches!(
+            state.undo_with_delta(),
+            Some(HistoryDelta::RestoreAll)
+        ));
+        assert!(matches!(
+            state.redo_with_delta(),
+            Some(HistoryDelta::ClearAll)
+        ));
     }
 }
