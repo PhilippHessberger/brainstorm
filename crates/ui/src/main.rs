@@ -2557,67 +2557,74 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let (p3x, p3y) = cell_pixel_pos(HexCoord::new(3, 0), 0, 0, false);
                 banner.put(&done_tile, p3x, p3y);
 
-                // Row 1 (col = 0..N): Hidden items tray interlocked below row 0
-                if layout_snapshot.hidden_items.is_empty() {
-                    let (empty_ghost, _) = build_hex_tile(
+                // Row 1: Hidden items tray interlocked below row 0, always followed by blue dashed ghost drop slots
+                let hidden_count = layout_snapshot.hidden_items.len();
+                for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
+                    let color_fill = hidden_item.stroke_color();
+                    let foreground = item_foreground(hidden_item, is_fullscreen.get(), None);
+                    let (hidden_tile, _) = build_hex_tile(
+                        false,
+                        HexTileStyle {
+                            color_fill,
+                            is_active: false,
+                            is_ghost: false,
+                        },
+                        foreground,
+                        Some("Ziehen, um diese Tile wieder in eine Toolbar zu legen"),
+                        &theme_config,
+                        &active_hex_drawing_areas,
+                    );
+                    hidden_tile.add_css_class("hidden-tray");
+                    hidden_tile.add_css_class(if idx % 2 == 0 {
+                        "hex-tile-wiggle"
+                    } else {
+                        "hex-tile-wiggle-alt"
+                    });
+                    let hidden_w: gtk4::Widget = hidden_tile.clone().upcast();
+                    attach_tile_drag_source(&hidden_w, hidden_item, HEX_W as i32, HEX_H as i32);
+                    {
+                        let toolbar_layout = Rc::clone(&toolbar_layout);
+                        let schedule_rebuild = Rc::clone(&schedule_rebuild);
+                        attach_tile_drop_target(&hidden_w, move |src_item| {
+                            toolbar_layout.borrow_mut().hide_item(src_item);
+                            toolbar_layout.borrow().save();
+                            schedule_rebuild();
+                        });
+                    }
+                    let (hx, hy) = cell_pixel_pos(HexCoord::new(idx as i32, 1), 0, 0, false);
+                    banner.put(&hidden_tile, hx, hy);
+                }
+
+                // Always show blue dashed ghost drop slots in row 1 so users can dock tiles to hide them
+                let total_row1_slots = (hidden_count + 1).max(3);
+                for slot_idx in hidden_count..total_row1_slots {
+                    let fg = if hidden_count == 0 && slot_idx == 0 {
+                        HexForeground::Icon("view-conceal-symbolic".to_string())
+                    } else {
+                        HexForeground::None
+                    };
+                    let (ghost_tile, _) = build_hex_tile(
                         false,
                         HexTileStyle {
                             color_fill: None,
                             is_active: false,
                             is_ghost: true,
                         },
-                        HexForeground::Icon("view-conceal-symbolic".to_string()),
+                        fg,
                         Some("Tile hierher ziehen zum Verstecken"),
                         &theme_config,
                         &active_hex_drawing_areas,
                     );
-                    empty_ghost.add_css_class("hidden-tray");
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                    let ghost_w: gtk4::Widget = empty_ghost.clone().upcast();
+                    let ghost_w: gtk4::Widget = ghost_tile.clone().upcast();
                     attach_tile_drop_target(&ghost_w, move |src_item| {
                         toolbar_layout.borrow_mut().hide_item(src_item);
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
                     });
-                    let (gx, gy) = cell_pixel_pos(HexCoord::new(0, 1), 0, 0, false);
-                    banner.put(&empty_ghost, gx, gy);
-                } else {
-                    for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
-                        let color_fill = hidden_item.stroke_color();
-                        let foreground = item_foreground(hidden_item, is_fullscreen.get(), None);
-                        let (hidden_tile, _) = build_hex_tile(
-                            false,
-                            HexTileStyle {
-                                color_fill,
-                                is_active: false,
-                                is_ghost: false,
-                            },
-                            foreground,
-                            Some("Ziehen, um diese Tile wieder in eine Toolbar zu legen"),
-                            &theme_config,
-                            &active_hex_drawing_areas,
-                        );
-                        hidden_tile.add_css_class("hidden-tray");
-                        hidden_tile.add_css_class(if idx % 2 == 0 {
-                            "hex-tile-wiggle"
-                        } else {
-                            "hex-tile-wiggle-alt"
-                        });
-                        let hidden_w: gtk4::Widget = hidden_tile.clone().upcast();
-                        attach_tile_drag_source(&hidden_w, hidden_item, HEX_W as i32, HEX_H as i32);
-                        {
-                            let toolbar_layout = Rc::clone(&toolbar_layout);
-                            let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                            attach_tile_drop_target(&hidden_w, move |src_item| {
-                                toolbar_layout.borrow_mut().hide_item(src_item);
-                                toolbar_layout.borrow().save();
-                                schedule_rebuild();
-                            });
-                        }
-                        let (hx, hy) = cell_pixel_pos(HexCoord::new(idx as i32, 1), 0, 0, false);
-                        banner.put(&hidden_tile, hx, hy);
-                    }
+                    let (gx, gy) = cell_pixel_pos(HexCoord::new(slot_idx as i32, 1), 0, 0, false);
+                    banner.put(&ghost_tile, gx, gy);
                 }
 
                 canvas_overlay.add_overlay(&banner);
