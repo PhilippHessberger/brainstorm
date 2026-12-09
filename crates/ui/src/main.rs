@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod theme;
 mod toolbar;
 
@@ -404,13 +406,56 @@ struct GpuState {
     _gl_libs: Vec<libloading::Library>,
 }
 
-fn init_gpu_state(area: &GLArea) -> Option<GpuState> {
-    area.make_current();
-    if let Some(err) = area.error() {
-        eprintln!("GLArea error: {err}");
-        return None;
+#[cfg(target_os = "windows")]
+fn is_valid_wgl_proc(ptr: *const std::ffi::c_void) -> bool {
+    let addr = ptr as usize;
+    addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != usize::MAX
+}
+
+#[cfg(target_os = "windows")]
+fn load_gl_context() -> (glow::Context, Vec<libloading::Library>) {
+    let mut gl_libs = Vec::new();
+    let gl_lib = unsafe { libloading::Library::new("opengl32.dll") }.ok();
+
+    type WglGetProcAddrFn =
+        unsafe extern "system" fn(*const std::ffi::c_char) -> *const std::ffi::c_void;
+
+    let wgl_get_proc: Option<WglGetProcAddrFn> = gl_lib.as_ref().and_then(|lib| unsafe {
+        lib.get::<WglGetProcAddrFn>(b"wglGetProcAddress\0")
+            .ok()
+            .map(|s| *s)
+    });
+
+    let gl = unsafe {
+        glow::Context::from_loader_function(|name| {
+            let Ok(c_name) = std::ffi::CString::new(name) else {
+                return std::ptr::null();
+            };
+            if let Some(get_proc) = wgl_get_proc {
+                let ptr = get_proc(c_name.as_ptr());
+                if is_valid_wgl_proc(ptr) {
+                    return ptr;
+                }
+            }
+            if let Some(lib) = gl_lib.as_ref() {
+                if let Ok(sym) = lib.get::<unsafe extern "system" fn()>(c_name.as_bytes_with_nul())
+                {
+                    return *sym as *const std::ffi::c_void;
+                }
+            }
+            std::ptr::null()
+        })
+    };
+
+    if let Some(lib) = gl_lib {
+        gl_libs.push(lib);
     }
 
+    (gl, gl_libs)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load_gl_context() -> (glow::Context, Vec<libloading::Library>) {
     let mut gl_libs = Vec::new();
     let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }.ok();
     let gl_lib = unsafe { libloading::Library::new("libGL.so.1") }.ok();
@@ -460,6 +505,18 @@ fn init_gpu_state(area: &GLArea) -> Option<GpuState> {
     if let Some(lib) = gl_lib {
         gl_libs.push(lib);
     }
+
+    (gl, gl_libs)
+}
+
+fn init_gpu_state(area: &GLArea) -> Option<GpuState> {
+    area.make_current();
+    if let Some(err) = area.error() {
+        eprintln!("GLArea error: {err}");
+        return None;
+    }
+
+    let (gl, gl_libs) = load_gl_context();
 
     match unsafe { GpuRenderer::new(gl) } {
         Ok(renderer) => Some(GpuState {

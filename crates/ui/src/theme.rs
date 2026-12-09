@@ -375,9 +375,18 @@ impl ThemeConfig {
     }
 
     pub fn config_path() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".config/brainstorm/theme.conf"))
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| PathBuf::from(dir).join("brainstorm").join("theme.conf"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".config/brainstorm/theme.conf"))
+        }
     }
 
     pub fn load_or_default() -> Self {

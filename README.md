@@ -34,6 +34,27 @@ cargo run --release
 ./scripts/install-desktop.sh
 ```
 
+## Voraussetzungen & Build (Windows / MSYS2 UCRT64)
+
+```powershell
+# MSYS2 installieren
+winget install --id MSYS2.MSYS2 -e --source winget
+
+# UCRT64-Toolchain, Rust, GTK4, pkg-config, Poppler & Icons installieren
+C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm && pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-poppler mingw-w64-ucrt-x86_64-adwaita-icon-theme"
+```
+
+```powershell
+# Qualitäts-Checks (fmt, clippy, tests)
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Portables Windows-Bundle inkl. DLLs & Poppler bauen (optional mit -RegisterFileAssoc)
+.\scripts\package-windows.ps1 -RegisterFileAssoc
+```
+
 ## Wichtigste Tastenkürzel
 
 | Kürzel | Aktion |

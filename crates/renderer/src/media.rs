@@ -30,8 +30,33 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     })
 }
 
+fn poppler_command(tool: &str) -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let exe_name = format!("{tool}.exe");
+        let resolved = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join(&exe_name)))
+            .filter(|candidate| candidate.is_file());
+
+        let mut cmd = match resolved {
+            Some(path) => Command::new(path),
+            None => Command::new(tool),
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(tool)
+    }
+}
+
 pub fn inspect_pdf(pdf_bytes: &[u8]) -> Result<PdfInfo, String> {
-    let mut child = Command::new("pdfinfo")
+    let mut child = poppler_command("pdfinfo")
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -139,7 +164,7 @@ pub fn render_pdf_page_rgba(
     let p = page_index_1based.max(1).to_string();
     let w = target_px_width.max(1).to_string();
 
-    let mut child = Command::new("pdftoppm")
+    let mut child = poppler_command("pdftoppm")
         .args([
             "-png",
             "-f",
