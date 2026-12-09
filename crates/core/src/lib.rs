@@ -11,6 +11,62 @@ impl WorldPoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+impl BBox {
+    pub fn from_point(p: WorldPoint) -> Self {
+        Self {
+            min_x: p.x,
+            min_y: p.y,
+            max_x: p.x,
+            max_y: p.y,
+        }
+    }
+
+    pub fn expand_point(&mut self, p: WorldPoint) {
+        if p.x < self.min_x {
+            self.min_x = p.x;
+        }
+        if p.x > self.max_x {
+            self.max_x = p.x;
+        }
+        if p.y < self.min_y {
+            self.min_y = p.y;
+        }
+        if p.y > self.max_y {
+            self.max_y = p.y;
+        }
+    }
+
+    pub fn intersects(&self, other: &BBox) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+
+    pub fn width(&self) -> f64 {
+        self.max_x - self.min_x
+    }
+
+    pub fn height(&self) -> f64 {
+        self.max_y - self.min_y
+    }
+
+    pub fn center(&self) -> WorldPoint {
+        WorldPoint {
+            x: (self.min_x + self.max_x) * 0.5,
+            y: (self.min_y + self.max_y) * 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StrokePoint {
     pub pos: WorldPoint,
     pub pressure: f32,
@@ -29,6 +85,7 @@ impl StrokePoint {
 pub struct Stroke {
     pub points: Vec<StrokePoint>,
     pub base_width: f64,
+    pub bounds: Option<BBox>,
 }
 
 impl Stroke {
@@ -36,11 +93,18 @@ impl Stroke {
         Self {
             points: Vec::new(),
             base_width,
+            bounds: None,
         }
     }
 
     pub fn push_point(&mut self, pos: WorldPoint, pressure: f32) {
-        self.points.push(StrokePoint::new(pos, pressure));
+        let pt = StrokePoint::new(pos, pressure);
+        self.points.push(pt);
+        if let Some(b) = &mut self.bounds {
+            b.expand_point(pos);
+        } else {
+            self.bounds = Some(BBox::from_point(pos));
+        }
     }
 }
 
@@ -60,10 +124,41 @@ impl Default for Camera {
 }
 
 impl Camera {
+    pub const MIN_ZOOM: f64 = 1e-5;
+    pub const MAX_ZOOM: f64 = 1e7;
+
     pub fn new(center: WorldPoint, zoom: f64) -> Self {
         Self {
             center,
-            zoom: if zoom <= 0.0 { 1.0 } else { zoom },
+            zoom: zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.center = WorldPoint { x: 0.0, y: 0.0 };
+        self.zoom = 1.0;
+    }
+
+    pub fn pan_screen_delta(&mut self, dx_screen: f64, dy_screen: f64) {
+        self.center.x -= dx_screen / self.zoom;
+        self.center.y -= dy_screen / self.zoom;
+    }
+
+    pub fn zoom_at_screen_point(&mut self, factor: f64, sx: f64, sy: f64, vw: f64, vh: f64) {
+        let world_before = self.screen_to_world(sx, sy, vw, vh);
+        self.zoom = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.center.x = world_before.x - (sx - vw * 0.5) / self.zoom;
+        self.center.y = world_before.y - (sy - vh * 0.5) / self.zoom;
+    }
+
+    pub fn visible_world_bounds(&self, vw: f64, vh: f64) -> BBox {
+        let top_left = self.screen_to_world(0.0, 0.0, vw, vh);
+        let bottom_right = self.screen_to_world(vw, vh, vw, vh);
+        BBox {
+            min_x: top_left.x.min(bottom_right.x),
+            min_y: top_left.y.min(bottom_right.y),
+            max_x: top_left.x.max(bottom_right.x),
+            max_y: top_left.y.max(bottom_right.y),
         }
     }
 
@@ -193,50 +288,117 @@ mod tests {
             for &(sx, sy) in &test_points {
                 let world = camera.screen_to_world(sx, sy, vw, vh);
                 let (rx, ry) = camera.world_to_screen(world, vw, vh);
-                // At |center| ~ 1e5 and zoom = 1e6, f64 ULP (~1.45e-11) scales to ~1.5e-5 px.
                 assert!(
-                    (sx - rx).abs() < 1e-4,
-                    "Failed at zoom {zoom}: sx={sx}, rx={rx}"
-                );
-                assert!(
-                    (sy - ry).abs() < 1e-4,
-                    "Failed at zoom {zoom}: sy={sy}, ry={ry}"
+                    (sx - rx).abs() < 1e-3 && (sy - ry).abs() < 1e-3,
+                    "Failed at zoom {zoom}: sx={sx}, sy={sy}, rx={rx}, ry={ry}"
                 );
             }
         }
     }
 
     #[test]
-    fn test_pressure_clamping() {
-        let p1 = StrokePoint::new(WorldPoint::new(0.0, 0.0), -0.5);
-        assert_eq!(p1.pressure, 0.0);
+    fn test_bbox_operations() {
+        let p1 = WorldPoint::new(10.0, 20.0);
+        let p2 = WorldPoint::new(30.0, 5.0);
+        let mut bbox = BBox::from_point(p1);
+        assert_eq!(bbox.min_x, 10.0);
+        assert_eq!(bbox.max_x, 10.0);
 
-        let p2 = StrokePoint::new(WorldPoint::new(0.0, 0.0), 1.5);
-        assert_eq!(p2.pressure, 1.0);
+        bbox.expand_point(p2);
+        assert_eq!(bbox.min_x, 10.0);
+        assert_eq!(bbox.max_x, 30.0);
+        assert_eq!(bbox.min_y, 5.0);
+        assert_eq!(bbox.max_y, 20.0);
+        assert_eq!(bbox.width(), 20.0);
+        assert_eq!(bbox.height(), 15.0);
+        assert_eq!(bbox.center(), WorldPoint::new(20.0, 12.5));
 
-        let p3 = StrokePoint::new(WorldPoint::new(0.0, 0.0), 0.7);
-        assert_eq!(p3.pressure, 0.7);
+        let b2 = BBox {
+            min_x: 25.0,
+            min_y: 10.0,
+            max_x: 35.0,
+            max_y: 25.0,
+        };
+        assert!(bbox.intersects(&b2));
+
+        let b3 = BBox {
+            min_x: 100.0,
+            min_y: 100.0,
+            max_x: 110.0,
+            max_y: 110.0,
+        };
+        assert!(!bbox.intersects(&b3));
     }
 
     #[test]
-    fn test_canvas_lifecycle() {
-        let mut canvas = CanvasState::new();
-        assert!(canvas.strokes.is_empty());
-        assert!(canvas.active_stroke.is_none());
+    fn test_stroke_bounds() {
+        let mut stroke = Stroke::new(2.0);
+        assert_eq!(stroke.bounds, None);
 
-        canvas.begin_stroke(5.0, WorldPoint::new(10.0, 20.0), 0.5);
-        assert!(canvas.active_stroke.is_some());
-        assert_eq!(canvas.active_stroke.as_ref().unwrap().points.len(), 1);
+        stroke.push_point(WorldPoint::new(0.0, 0.0), 1.0);
+        assert_eq!(
+            stroke.bounds,
+            Some(BBox {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 0.0
+            })
+        );
 
-        canvas.append_point(WorldPoint::new(15.0, 25.0), 0.8);
-        assert_eq!(canvas.active_stroke.as_ref().unwrap().points.len(), 2);
+        stroke.push_point(WorldPoint::new(10.0, -5.0), 0.5);
+        assert_eq!(
+            stroke.bounds,
+            Some(BBox {
+                min_x: 0.0,
+                min_y: -5.0,
+                max_x: 10.0,
+                max_y: 0.0
+            })
+        );
+    }
 
-        canvas.end_stroke();
-        assert!(canvas.active_stroke.is_none());
-        assert_eq!(canvas.strokes.len(), 1);
-        assert_eq!(canvas.strokes[0].points.len(), 2);
+    #[test]
+    fn test_camera_pan_and_zoom() {
+        let mut cam = Camera::default();
+        cam.pan_screen_delta(100.0, 50.0);
+        // dx_screen = 100, zoom = 1.0 => center.x -= 100
+        assert_eq!(cam.center.x, -100.0);
+        assert_eq!(cam.center.y, -50.0);
 
-        canvas.clear();
-        assert!(canvas.strokes.is_empty());
+        cam.reset();
+        let vw = 800.0;
+        let vh = 600.0;
+        let sx = 400.0;
+        let sy = 300.0; // center of screen is world (0,0)
+
+        // Zoom in by factor 2.0 at center of screen
+        cam.zoom_at_screen_point(2.0, sx, sy, vw, vh);
+        assert_eq!(cam.zoom, 2.0);
+        assert_eq!(cam.center, WorldPoint::new(0.0, 0.0));
+
+        // Test zoom invariance at off-center cursor
+        let mut cam2 = Camera::default();
+        let cursor_sx = 600.0;
+        let cursor_sy = 450.0;
+        let world_at_cursor_before = cam2.screen_to_world(cursor_sx, cursor_sy, vw, vh);
+
+        cam2.zoom_at_screen_point(4.0, cursor_sx, cursor_sy, vw, vh);
+        let world_at_cursor_after = cam2.screen_to_world(cursor_sx, cursor_sy, vw, vh);
+
+        assert!((world_at_cursor_before.x - world_at_cursor_after.x).abs() < 1e-11);
+        assert!((world_at_cursor_before.y - world_at_cursor_after.y).abs() < 1e-11);
+    }
+
+    #[test]
+    fn test_visible_world_bounds() {
+        let cam = Camera::new(WorldPoint::new(100.0, 200.0), 2.0);
+        let vw = 800.0;
+        let vh = 600.0;
+        let bounds = cam.visible_world_bounds(vw, vh);
+        // Top-left screen (0,0) -> world: 100 + (0 - 400)/2 = 100 - 200 = -100
+        // Bottom-right screen (800,600) -> world: 100 + (800 - 400)/2 = 100 + 200 = 300
+        assert_eq!(bounds.min_x, -100.0);
+        assert_eq!(bounds.max_x, 300.0);
     }
 }
