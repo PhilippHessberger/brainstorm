@@ -108,22 +108,15 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
     let cam_y = state.camera.center.y.to_string();
     let cam_zoom = state.camera.zoom.to_string();
 
-    {
-        let mut meta_stmt = tx
-            .prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
-            .map_err(|e| format!("Meta-Statement fehlgeschlagen: {e}"))?;
-
-        for (key, value) in [
+    upsert_meta_entries(
+        &tx,
+        &[
             ("schema_version", SCHEMA_VERSION),
             ("camera_x", cam_x.as_str()),
             ("camera_y", cam_y.as_str()),
             ("camera_zoom", cam_zoom.as_str()),
-        ] {
-            meta_stmt
-                .execute(params![key, value])
-                .map_err(|e| format!("Meta-Schreiben für '{key}' fehlgeschlagen: {e}"))?;
-        }
-    }
+        ],
+    )?;
 
     tx.execute("DELETE FROM strokes", [])
         .map_err(|e| format!("Leeren der Tabelle 'strokes' fehlgeschlagen: {e}"))?;
@@ -238,6 +231,58 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
 
     tx.commit()
         .map_err(|e| format!("Commit der Speicher-Transaktion fehlgeschlagen: {e}"))?;
+
+    Ok(())
+}
+
+fn upsert_meta_entries(
+    tx: &rusqlite::Transaction<'_>,
+    entries: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut meta_stmt = tx
+        .prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
+        .map_err(|e| format!("Meta-Statement fehlgeschlagen: {e}"))?;
+
+    for (key, value) in entries {
+        meta_stmt
+            .execute(params![key, value])
+            .map_err(|e| format!("Meta-Schreiben für '{key}' fehlgeschlagen: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Updates only `camera_x`, `camera_y`, and `camera_zoom` in an existing `.brainstorm` SQLite file.
+pub fn save_camera_only(path: &Path, camera: &Camera) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Datei '{}' existiert nicht", path.display()));
+    }
+
+    let mut conn = Connection::open(path).map_err(|e| {
+        format!(
+            "SQLite-Datei '{}' konnte nicht geöffnet werden: {e}",
+            path.display()
+        )
+    })?;
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Transaktion konnte nicht gestartet werden: {e}"))?;
+
+    let cam_x = camera.center.x.to_string();
+    let cam_y = camera.center.y.to_string();
+    let cam_zoom = camera.zoom.to_string();
+
+    upsert_meta_entries(
+        &tx,
+        &[
+            ("camera_x", cam_x.as_str()),
+            ("camera_y", cam_y.as_str()),
+            ("camera_zoom", cam_zoom.as_str()),
+        ],
+    )?;
+
+    tx.commit()
+        .map_err(|e| format!("Commit der Kamera-Transaktion fehlgeschlagen: {e}"))?;
 
     Ok(())
 }
@@ -860,6 +905,38 @@ mod tests {
         assert_eq!(loaded.stroke_count(), 0);
         assert!(loaded.media_assets().is_empty());
         assert!(loaded.media_items().is_empty());
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_save_camera_only_preserves_strokes_and_updates_camera() {
+        let path = temp_board_path("save_camera_only");
+        cleanup_sqlite_files(&path);
+
+        let missing_res = save_camera_only(&path, &Camera::default());
+        assert!(missing_res.is_err());
+
+        let mut state = CanvasState::new();
+        state.camera = Camera::new(WorldPoint::new(10.0, 20.0), 1.0);
+        state.begin_stroke_colored(5.0, StrokeColor::GREEN, WorldPoint::new(100.0, -50.0), 0.4);
+        state.append_point(WorldPoint::new(220.0, 75.0), 0.8);
+        state.end_stroke();
+
+        save_board(&path, &state).expect("initial save_board should succeed");
+
+        let updated_camera = Camera::new(WorldPoint::new(-432.5, 987.25), 3.75);
+        save_camera_only(&path, &updated_camera).expect("save_camera_only should succeed");
+
+        let loaded = load_board(&path).expect("load_board after save_camera_only should succeed");
+        assert_eq!(loaded.camera.center, updated_camera.center);
+        assert_eq!(loaded.camera.zoom, updated_camera.zoom);
+        assert_eq!(loaded.stroke_count(), 1);
+        let stroke = loaded.strokes_iter().next().unwrap();
+        assert_eq!(stroke.color, StrokeColor::GREEN);
+        assert_eq!(stroke.points.len(), 2);
+        assert_eq!(stroke.points[0].pos, WorldPoint::new(100.0, -50.0));
+        assert_eq!(stroke.points[1].pos, WorldPoint::new(220.0, 75.0));
 
         cleanup_sqlite_files(&path);
     }

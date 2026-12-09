@@ -712,19 +712,99 @@ fn build_media_file_dialog() -> gtk4::FileDialog {
         .build()
 }
 
-fn net_config_path() -> Option<PathBuf> {
+fn config_file_path(file_name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA")
             .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join("brainstorm").join("net.conf"))
+            .map(|dir| PathBuf::from(dir).join("brainstorm").join(file_name))
     }
     #[cfg(not(target_os = "windows"))]
     {
         std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".config/brainstorm/net.conf"))
+            .map(|h| PathBuf::from(h).join(".config/brainstorm").join(file_name))
     }
+}
+
+fn net_config_path() -> Option<PathBuf> {
+    config_file_path("net.conf")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowPrefs {
+    width: i32,
+    height: i32,
+    maximized: bool,
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            width: 1100,
+            height: 750,
+            maximized: false,
+        }
+    }
+}
+
+fn load_window_prefs() -> WindowPrefs {
+    let mut prefs = WindowPrefs::default();
+    let Some(path) = config_file_path("window.conf") else {
+        return prefs;
+    };
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return prefs;
+    };
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "width" => {
+                if let Ok(w) = val.parse::<i32>() {
+                    if w >= 300 {
+                        prefs.width = w;
+                    }
+                }
+            }
+            "height" => {
+                if let Ok(h) = val.parse::<i32>() {
+                    if h >= 240 {
+                        prefs.height = h;
+                    }
+                }
+            }
+            "maximized" => match val {
+                "true" => prefs.maximized = true,
+                "false" => prefs.maximized = false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    prefs
+}
+
+fn save_window_prefs(prefs: &WindowPrefs) {
+    let Some(path) = config_file_path("window.conf") else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let content = format!(
+        "width={}\nheight={}\nmaximized={}\n",
+        prefs.width, prefs.height, prefs.maximized
+    );
+    let _ = std::fs::write(path, content);
 }
 
 fn default_display_name() -> String {
@@ -872,12 +952,16 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let close_dialog_open: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let synced_asset_ids: Rc<RefCell<HashSet<u64>>> = Rc::new(RefCell::new(HashSet::new()));
 
+    let wp = load_window_prefs();
     let window = ApplicationWindow::builder()
         .application(app)
         .title(DEFAULT_WINDOW_TITLE)
-        .default_width(1100)
-        .default_height(750)
+        .default_width(wp.width)
+        .default_height(wp.height)
         .build();
+    if wp.maximized {
+        window.maximize();
+    }
     window.add_css_class("brainstorm-window");
     update_window_title(&window, initial_path.as_deref());
 
@@ -1979,6 +2063,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let window = window.clone();
         let status_label = status_label.clone();
         let is_dirty = Rc::clone(&is_dirty);
+        let joined_remote_session = Rc::clone(&joined_remote_session);
         Rc::new(move |path: PathBuf| {
             let state = canvas_state.borrow();
             let res = brainstorm_core::storage::save_board(&path, &state);
@@ -1990,6 +2075,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 Ok(()) => {
                     *current_file.borrow_mut() = Some(path.clone());
                     is_dirty.set(false);
+                    joined_remote_session.set(false);
                     update_window_title(&window, Some(&path));
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Board");
                     status_label.set_text(&format!(
@@ -4437,6 +4523,36 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
     // Lightweight timer polling asynchronous PDF renders and uploading textures to GPU
     let window_alive = Rc::new(Cell::new(true));
+    let persist_window_and_camera: Rc<dyn Fn(&ApplicationWindow)> = {
+        let is_fullscreen = Rc::clone(&is_fullscreen);
+        let net_manager = Rc::clone(&net_manager);
+        let current_file = Rc::clone(&current_file);
+        let canvas_state = Rc::clone(&canvas_state);
+        Rc::new(move |win: &ApplicationWindow| {
+            if !is_fullscreen.get() && win.width() >= 300 && win.height() >= 240 {
+                let maximized = win.is_maximized();
+                let (width, height) = if maximized {
+                    let prev = load_window_prefs();
+                    (prev.width, prev.height)
+                } else {
+                    (win.width(), win.height())
+                };
+                save_window_prefs(&WindowPrefs {
+                    width,
+                    height,
+                    maximized,
+                });
+            }
+            if !net_manager.is_connected() {
+                if let Some(path) = current_file.borrow().clone() {
+                    let _ = brainstorm_core::storage::save_camera_only(
+                        &path,
+                        &canvas_state.borrow().camera,
+                    );
+                }
+            }
+        })
+    };
     {
         let is_dirty = Rc::clone(&is_dirty);
         let closing_confirmed = Rc::clone(&closing_confirmed);
@@ -4444,8 +4560,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let current_file = Rc::clone(&current_file);
         let save_to_path_returning = Rc::clone(&save_to_path_returning);
         let perform_save_as_then = Rc::clone(&perform_save_as_then);
+        let persist_window_and_camera = Rc::clone(&persist_window_and_camera);
         window.connect_close_request(move |win| {
             if !is_dirty.get() || closing_confirmed.get() {
+                persist_window_and_camera(win);
                 return glib::Propagation::Proceed;
             }
             if close_dialog_open.get() {
@@ -4468,6 +4586,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let current_file = Rc::clone(&current_file);
             let save_to_path_returning = Rc::clone(&save_to_path_returning);
             let perform_save_as_then = Rc::clone(&perform_save_as_then);
+            let persist_window_and_camera = Rc::clone(&persist_window_and_camera);
             let parent_win = win.clone();
             let win = win.clone();
             dialog.choose(Some(&parent_win), gio::Cancellable::NONE, move |res| {
@@ -4476,6 +4595,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     Ok(1) => {
                         is_dirty.set(false);
                         closing_confirmed.set(true);
+                        persist_window_and_camera(&win);
                         win.close();
                     }
                     Ok(2) => {
@@ -4484,15 +4604,18 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             if save_to_path_returning(path) {
                                 is_dirty.set(false);
                                 closing_confirmed.set(true);
+                                persist_window_and_camera(&win);
                                 win.close();
                             }
                         } else {
                             let is_dirty = Rc::clone(&is_dirty);
                             let closing_confirmed = Rc::clone(&closing_confirmed);
+                            let persist_window_and_camera = Rc::clone(&persist_window_and_camera);
                             let win = win.clone();
                             perform_save_as_then(Some(Box::new(move || {
                                 is_dirty.set(false);
                                 closing_confirmed.set(true);
+                                persist_window_and_camera(&win);
                                 win.close();
                             })));
                         }
