@@ -528,12 +528,19 @@ impl GpuRenderer {
                     let base_alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
                     let alpha = base_alpha * alpha_factor;
 
-                    let capsule_color =
-                        if config.color_by_lod || lod_reference.is_some() || is_fade_zone {
-                            [0.92, 0.42, 0.05, alpha]
-                        } else {
-                            [0.1, 0.1, 0.1, alpha]
-                        };
+                    let capsule_color = match lod_res {
+                        StrokeLod::Culled => [0.65, 0.65, 0.65, 0.35],
+                        StrokeLod::DotHint => [0.15, 0.45, 0.95, 0.85],
+                        StrokeLod::Full { .. } => {
+                            if is_fade_zone && (config.color_by_lod || lod_reference.is_some()) {
+                                [0.92, 0.42, 0.05, alpha]
+                            } else if config.color_by_lod || lod_reference.is_some() {
+                                [0.1, 0.55, 0.2, alpha]
+                            } else {
+                                [0.1, 0.1, 0.1, alpha]
+                            }
+                        }
+                    };
 
                     // Quick BBox check
                     let min_bx = x0.min(x1) - raw_max_r - 2.0;
@@ -636,12 +643,19 @@ impl GpuRenderer {
                     let base_alpha = ((r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
                     let alpha = base_alpha * alpha_factor;
 
-                    let capsule_color =
-                        if config.color_by_lod || lod_reference.is_some() || is_fade_zone {
-                            [0.92, 0.42, 0.05, alpha]
-                        } else {
-                            [0.1, 0.1, 0.1, alpha]
-                        };
+                    let capsule_color = match lod_res {
+                        StrokeLod::Culled => [0.65, 0.65, 0.65, 0.35],
+                        StrokeLod::DotHint => [0.15, 0.45, 0.95, 0.85],
+                        StrokeLod::Full { .. } => {
+                            if is_fade_zone && (config.color_by_lod || lod_reference.is_some()) {
+                                [0.92, 0.42, 0.05, alpha]
+                            } else if config.color_by_lod || lod_reference.is_some() {
+                                [0.1, 0.55, 0.2, alpha]
+                            } else {
+                                [0.1, 0.1, 0.1, alpha]
+                            }
+                        }
+                    };
 
                     let min_bx = sx - r - 2.0;
                     let max_bx = sx + r + 2.0;
