@@ -1,0 +1,15 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Lokale Test-Boards & Datenbanken
+*.brainstorm
+*.sqlite
+*.db

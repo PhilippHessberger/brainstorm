@@ -1,0 +1,10 @@
+[package]
+name = "brainstorm-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+brainstorm-core = { path = "../core" }
+brainstorm-renderer = { path = "../renderer" }
+gtk4 = { workspace = true }

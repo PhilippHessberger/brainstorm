@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/renderer",
+    "crates/ui",
+]
+default-members = ["crates/ui"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+gtk4 = { version = "0.9", features = ["v4_14"] }
