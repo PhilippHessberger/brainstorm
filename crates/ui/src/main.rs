@@ -1,19 +1,62 @@
-use brainstorm_core::{Camera, CanvasState};
+use brainstorm_core::{Camera, CanvasState, StrokeColor};
 use brainstorm_renderer::gpu::GpuRenderer;
 use brainstorm_renderer::RenderConfig;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Application, ApplicationWindow, Button, CheckButton, EventControllerKey,
+    glib, Application, ApplicationWindow, Button, CheckButton, CssProvider, EventControllerKey,
     EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, Frame, GLArea,
-    GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation, SpinButton,
+    GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation, Separator, SpinButton,
     ToggleButton,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Once;
 
 const APP_ID: &str = "com.github.phil.brainstorm";
-const PEN_SCREEN_WIDTH: f64 = 4.0;
+const ERASER_SCREEN_RADIUS: f64 = 14.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTool {
+    Pen,
+    Eraser,
+}
+
+fn install_swatch_css() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if let Some(display) = gdk::Display::default() {
+            let provider = CssProvider::new();
+            provider.load_from_string(
+                "
+                .swatch {
+                    min-width: 22px;
+                    min-height: 22px;
+                    padding: 0;
+                    border-radius: 50%;
+                    border: 2px solid rgba(0, 0, 0, 0.2);
+                    background-image: none;
+                }
+                .swatch:checked {
+                    border: 3px solid #222;
+                    box-shadow: 0 0 0 2px #ffffff inset;
+                }
+                .swatch-black { background-color: #1a1a1a; }
+                .swatch-blue { background-color: #1c5ed6; }
+                .swatch-red { background-color: #d92b2b; }
+                .swatch-green { background-color: #1f8c45; }
+                .swatch-orange { background-color: #e87a14; }
+                .swatch-purple { background-color: #7d3bed; }
+                ",
+            );
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
 
 struct GpuState {
     renderer: GpuRenderer,
@@ -118,7 +161,12 @@ fn main() {
 }
 
 fn build_ui(app: &Application) {
+    install_swatch_css();
+
     let canvas_state = Rc::new(RefCell::new(CanvasState::new()));
+    let active_tool = Rc::new(Cell::new(ActiveTool::Pen));
+    let active_color = Rc::new(Cell::new(StrokeColor::BLACK));
+    let pen_screen_width = Rc::new(Cell::new(4.0));
     let space_held = Rc::new(Cell::new(false));
     let last_cursor = Rc::new(Cell::new((550.0, 375.0)));
     let last_pan_offset = Rc::new(Cell::new((0.0, 0.0)));
@@ -140,24 +188,139 @@ fn build_ui(app: &Application) {
     let header_bar = HeaderBar::new();
     window.set_titlebar(Some(&header_bar));
 
+    // HeaderBar left: Pen/Eraser, 6-color palette, S/M/L widths, Undo/Redo
+    let tool_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    let pen_btn = ToggleButton::with_label("Pen");
+    pen_btn.set_active(true);
+    pen_btn.set_tooltip_text(Some("Stift (P)"));
+    let eraser_btn = ToggleButton::with_label("Eraser");
+    eraser_btn.set_group(Some(&pen_btn));
+    eraser_btn.set_tooltip_text(Some("Radierer (E)"));
+    tool_box.append(&pen_btn);
+    tool_box.append(&eraser_btn);
+    header_bar.pack_start(&tool_box);
+
+    {
+        let active_tool = Rc::clone(&active_tool);
+        pen_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_tool.set(ActiveTool::Pen);
+            }
+        });
+    }
+    {
+        let active_tool = Rc::clone(&active_tool);
+        eraser_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                active_tool.set(ActiveTool::Eraser);
+            }
+        });
+    }
+
+    let sep1 = Separator::new(Orientation::Vertical);
+    header_bar.pack_start(&sep1);
+
+    let palette_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    let palette_defs = [
+        (StrokeColor::BLACK, "swatch-black", "Schwarz (1)"),
+        (StrokeColor::BLUE, "swatch-blue", "Blau (2)"),
+        (StrokeColor::RED, "swatch-red", "Rot (3)"),
+        (StrokeColor::GREEN, "swatch-green", "Grün (4)"),
+        (StrokeColor::ORANGE, "swatch-orange", "Orange (5)"),
+        (StrokeColor::PURPLE, "swatch-purple", "Violett (6)"),
+    ];
+    let mut color_btns: Vec<ToggleButton> = Vec::with_capacity(palette_defs.len());
+    for &(color, css_class, tooltip) in &palette_defs {
+        let btn = ToggleButton::new();
+        btn.add_css_class("swatch");
+        btn.add_css_class(css_class);
+        btn.set_valign(gtk4::Align::Center);
+        btn.set_tooltip_text(Some(tooltip));
+        if let Some(first) = color_btns.first() {
+            btn.set_group(Some(first));
+        } else {
+            btn.set_active(true);
+        }
+        let active_color = Rc::clone(&active_color);
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                active_color.set(color);
+            }
+        });
+        palette_box.append(&btn);
+        color_btns.push(btn);
+    }
+    header_bar.pack_start(&palette_box);
+
+    let sep2 = Separator::new(Orientation::Vertical);
+    header_bar.pack_start(&sep2);
+
+    let width_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    let width_defs: [(&str, f64); 3] = [("S", 2.0), ("M", 4.0), ("L", 8.0)];
+    let mut width_first: Option<ToggleButton> = None;
+    for (label, width) in width_defs {
+        let btn = ToggleButton::with_label(label);
+        if let Some(ref first) = width_first {
+            btn.set_group(Some(first));
+        } else {
+            width_first = Some(btn.clone());
+        }
+        if (width - 4.0).abs() < f64::EPSILON {
+            btn.set_active(true);
+        }
+        let pen_screen_width = Rc::clone(&pen_screen_width);
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                pen_screen_width.set(width);
+            }
+        });
+        width_box.append(&btn);
+    }
+    header_bar.pack_start(&width_box);
+
+    let sep3 = Separator::new(Orientation::Vertical);
+    header_bar.pack_start(&sep3);
+
+    let history_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    let undo_btn = Button::with_label("↶");
+    undo_btn.set_tooltip_text(Some("Rückgängig (Strg+Z)"));
+    undo_btn.set_sensitive(false);
+    let redo_btn = Button::with_label("↷");
+    redo_btn.set_tooltip_text(Some("Wiederholen (Strg+Y)"));
+    redo_btn.set_sensitive(false);
+    history_box.append(&undo_btn);
+    history_box.append(&redo_btn);
+    header_bar.pack_start(&history_box);
+
+    // HeaderBar right: Clear, Reset View, Debug
     let clear_button = Button::with_label("Clear");
-    header_bar.pack_start(&clear_button);
+    header_bar.pack_end(&clear_button);
 
     let reset_view_button = Button::with_label("Reset View");
-    header_bar.pack_start(&reset_view_button);
+    header_bar.pack_end(&reset_view_button);
 
     let debug_toggle = ToggleButton::with_label("Debug");
     debug_toggle.set_active(false);
-    header_bar.pack_start(&debug_toggle);
+    header_bar.pack_end(&debug_toggle);
+
+    // Root layout: main_box (canvas + debug panel) above compact status bar
+    let root_box = gtk4::Box::new(Orientation::Vertical, 0);
+    window.set_child(Some(&root_box));
+
+    // Main layout container: Horizontal Box containing main GLArea on left, debug_panel on right
+    let main_box = gtk4::Box::new(Orientation::Horizontal, 0);
+    main_box.set_vexpand(true);
+    root_box.append(&main_box);
 
     let status_label = Label::new(Some(
         "Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0",
     ));
-    header_bar.pack_end(&status_label);
-
-    // Main layout container: Horizontal Box containing main GLArea on left, debug_panel on right
-    let main_box = gtk4::Box::new(Orientation::Horizontal, 0);
-    window.set_child(Some(&main_box));
+    status_label.set_xalign(0.0);
+    status_label.set_margin_start(8);
+    status_label.set_margin_end(8);
+    status_label.set_margin_top(2);
+    status_label.set_margin_bottom(2);
+    root_box.append(&status_label);
 
     let gl_area = GLArea::new();
     gl_area.set_hexpand(true);
@@ -579,7 +742,7 @@ fn build_ui(app: &Application) {
                 .generate_stress_test_strokes(10_000);
             let state = canvas_state.borrow();
             let zoom = state.camera.zoom;
-            let strokes_count = state.strokes.len();
+            let strokes_count = state.stroke_count();
             drop(state);
             queue_both();
             status_label.set_text(&format!(
@@ -600,7 +763,7 @@ fn build_ui(app: &Application) {
                 .generate_stress_test_strokes(50_000);
             let state = canvas_state.borrow();
             let zoom = state.camera.zoom;
-            let strokes_count = state.strokes.len();
+            let strokes_count = state.stroke_count();
             drop(state);
             queue_both();
             status_label.set_text(&format!(
@@ -725,15 +888,94 @@ fn build_ui(app: &Application) {
         });
     }
 
+    let sync_history_buttons = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let undo_btn = undo_btn.clone();
+        let redo_btn = redo_btn.clone();
+        Rc::new(move || {
+            let state = canvas_state.borrow();
+            undo_btn.set_sensitive(state.can_undo());
+            redo_btn.set_sensitive(state.can_redo());
+        })
+    };
+
+    let perform_undo = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let status_label = status_label.clone();
+        Rc::new(move || {
+            let mut state = canvas_state.borrow_mut();
+            if state.undo() {
+                let zoom = state.camera.zoom;
+                let stroke_count = state.stroke_count();
+                drop(state);
+                sync_history_buttons();
+                queue_both();
+                status_label.set_text(&format!(
+                    "Source: Undo | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            }
+        })
+    };
+
+    let perform_redo = {
+        let canvas_state = Rc::clone(&canvas_state);
+        let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
+        let status_label = status_label.clone();
+        Rc::new(move || {
+            let mut state = canvas_state.borrow_mut();
+            if state.redo() {
+                let zoom = state.camera.zoom;
+                let stroke_count = state.stroke_count();
+                drop(state);
+                sync_history_buttons();
+                queue_both();
+                status_label.set_text(&format!(
+                    "Source: Redo | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            }
+        })
+    };
+
+    {
+        let perform_undo = Rc::clone(&perform_undo);
+        undo_btn.connect_clicked(move |_| {
+            perform_undo();
+        });
+    }
+
+    {
+        let perform_redo = Rc::clone(&perform_redo);
+        redo_btn.connect_clicked(move |_| {
+            perform_redo();
+        });
+    }
+
     // Clear button callback
     {
         let canvas_state = Rc::clone(&canvas_state);
         let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
         clear_button.connect_clicked(move |_| {
-            canvas_state.borrow_mut().clear();
+            let mut state = canvas_state.borrow_mut();
+            state.clear();
+            let zoom = state.camera.zoom;
+            let stroke_count = state.stroke_count();
+            drop(state);
+            sync_history_buttons();
             queue_both();
-            status_label.set_text("Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0");
+            status_label.set_text(&format!(
+                "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
+                format_zoom(zoom),
+                stroke_count
+            ));
         });
     }
 
@@ -746,7 +988,7 @@ fn build_ui(app: &Application) {
             let mut state = canvas_state.borrow_mut();
             state.camera.reset();
             let zoom = state.camera.zoom;
-            let strokes_count = state.strokes.len();
+            let strokes_count = state.stroke_count();
             drop(state);
             queue_both();
             status_label.set_text(&format!(
@@ -759,6 +1001,7 @@ fn build_ui(app: &Application) {
 
     // Stylus Gesture
     let stylus = GestureStylus::new();
+    let stylus_erasing = Rc::new(Cell::new(false));
     {
         let gl_area_prox = gl_area.clone();
         stylus.connect_proximity(move |_gesture, _x, _y| {
@@ -771,6 +1014,10 @@ fn build_ui(app: &Application) {
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let active_tool = Rc::clone(&active_tool);
+        let active_color = Rc::clone(&active_color);
+        let pen_screen_width = Rc::clone(&pen_screen_width);
+        let stylus_erasing = Rc::clone(&stylus_erasing);
 
         stylus.connect_down(move |gesture, x, y| {
             gl_area.set_cursor_from_name(Some("none"));
@@ -783,18 +1030,43 @@ fn build_ui(app: &Application) {
             let zoom = state.camera.zoom;
             drop(state);
 
-            let world_width = PEN_SCREEN_WIDTH / zoom;
-            canvas_state
-                .borrow_mut()
-                .begin_stroke(world_width, world_pt, pressure);
+            let is_eraser = active_tool.get() == ActiveTool::Eraser
+                || gesture
+                    .device_tool()
+                    .is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
 
-            let stroke_count = canvas_state.borrow().strokes.len() + 1;
-            status_label.set_text(&format!(
-                "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
-                pressure,
-                format_zoom(zoom),
-                stroke_count
-            ));
+            if is_eraser {
+                stylus_erasing.set(true);
+                let mut state = canvas_state.borrow_mut();
+                state.begin_erase();
+                state.erase_at(world_pt, ERASER_SCREEN_RADIUS / zoom);
+                let stroke_count = state.stroke_count();
+                drop(state);
+
+                status_label.set_text(&format!(
+                    "Source: Stylus (Eraser) | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            } else {
+                stylus_erasing.set(false);
+                let world_width = pen_screen_width.get() / zoom;
+                canvas_state.borrow_mut().begin_stroke_colored(
+                    world_width,
+                    active_color.get(),
+                    world_pt,
+                    pressure,
+                );
+
+                let stroke_count = canvas_state.borrow().stroke_count() + 1;
+                status_label.set_text(&format!(
+                    "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            }
 
             queue_both();
         });
@@ -805,6 +1077,7 @@ fn build_ui(app: &Application) {
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
+        let stylus_erasing = Rc::clone(&stylus_erasing);
 
         stylus.connect_motion(move |gesture, x, y| {
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
@@ -816,17 +1089,33 @@ fn build_ui(app: &Application) {
             let zoom = state.camera.zoom;
             drop(state);
 
-            canvas_state.borrow_mut().append_point(world_pt, pressure);
+            if stylus_erasing.get() {
+                let erased = canvas_state
+                    .borrow_mut()
+                    .erase_at(world_pt, ERASER_SCREEN_RADIUS / zoom);
+                if erased > 0 {
+                    let stroke_count = canvas_state.borrow().stroke_count();
+                    status_label.set_text(&format!(
+                        "Source: Stylus (Eraser) | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                        pressure,
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                    queue_both();
+                }
+            } else {
+                canvas_state.borrow_mut().append_point(world_pt, pressure);
 
-            let stroke_count = canvas_state.borrow().strokes.len();
-            status_label.set_text(&format!(
-                "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
-                pressure,
-                format_zoom(zoom),
-                stroke_count
-            ));
+                let stroke_count = canvas_state.borrow().stroke_count() + 1;
+                status_label.set_text(&format!(
+                    "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
 
-            queue_both();
+                queue_both();
+            }
         });
     }
 
@@ -834,7 +1123,9 @@ fn build_ui(app: &Application) {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
+        let stylus_erasing = Rc::clone(&stylus_erasing);
 
         stylus.connect_up(move |gesture, x, y| {
             let pressure = gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
@@ -845,19 +1136,34 @@ fn build_ui(app: &Application) {
             let zoom = state.camera.zoom;
             drop(state);
 
-            {
-                let mut c = canvas_state.borrow_mut();
-                c.append_point(world_pt, pressure);
-                c.end_stroke();
-            }
+            if stylus_erasing.get() {
+                canvas_state.borrow_mut().end_erase();
+                stylus_erasing.set(false);
+                sync_history_buttons();
 
-            let stroke_count = canvas_state.borrow().strokes.len();
-            status_label.set_text(&format!(
-                "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
-                pressure,
-                format_zoom(zoom),
-                stroke_count
-            ));
+                let stroke_count = canvas_state.borrow().stroke_count();
+                status_label.set_text(&format!(
+                    "Source: Stylus (Eraser) | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            } else {
+                {
+                    let mut c = canvas_state.borrow_mut();
+                    c.append_point(world_pt, pressure);
+                    c.end_stroke();
+                }
+                sync_history_buttons();
+
+                let stroke_count = canvas_state.borrow().stroke_count();
+                status_label.set_text(&format!(
+                    "Source: Stylus | Pressure: {:.2} | Zoom: {} | Strokes: {}",
+                    pressure,
+                    format_zoom(zoom),
+                    stroke_count
+                ));
+            }
 
             queue_both();
         });
@@ -868,6 +1174,8 @@ fn build_ui(app: &Application) {
     // Mouse Fallback & Panning GestureDrag
     let drag = GestureDrag::new();
     drag.set_button(0);
+    let drag_erasing = Rc::new(Cell::new(false));
+    let drag_panning = Rc::new(Cell::new(false));
 
     {
         let canvas_state = Rc::clone(&canvas_state);
@@ -876,6 +1184,11 @@ fn build_ui(app: &Application) {
         let status_label = status_label.clone();
         let space_held = Rc::clone(&space_held);
         let last_pan_offset = Rc::clone(&last_pan_offset);
+        let active_tool = Rc::clone(&active_tool);
+        let active_color = Rc::clone(&active_color);
+        let pen_screen_width = Rc::clone(&pen_screen_width);
+        let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_panning = Rc::clone(&drag_panning);
 
         drag.connect_drag_begin(move |gesture, x, y| {
             if !is_pointer_fallback(gesture) {
@@ -884,8 +1197,10 @@ fn build_ui(app: &Application) {
 
             let button = gesture.current_button();
             let is_panning = button == 2 || button == 3 || space_held.get();
+            drag_panning.set(is_panning);
 
             if is_panning {
+                drag_erasing.set(false);
                 last_pan_offset.set((0.0, 0.0));
             } else {
                 let state = canvas_state.borrow();
@@ -895,18 +1210,38 @@ fn build_ui(app: &Application) {
                 let zoom = state.camera.zoom;
                 drop(state);
 
-                let world_width = PEN_SCREEN_WIDTH / zoom;
-                canvas_state
-                    .borrow_mut()
-                    .begin_stroke(world_width, world_pt, 0.5);
+                if active_tool.get() == ActiveTool::Eraser {
+                    drag_erasing.set(true);
+                    let mut state = canvas_state.borrow_mut();
+                    state.begin_erase();
+                    state.erase_at(world_pt, ERASER_SCREEN_RADIUS / zoom);
+                    let stroke_count = state.stroke_count();
+                    drop(state);
 
-                let stroke_count = canvas_state.borrow().strokes.len() + 1;
-                status_label.set_text(&format!(
-                    "Source: Mouse | Pressure: 0.50 | Zoom: {} | Strokes: {}",
-                    format_zoom(zoom),
-                    stroke_count
-                ));
-                queue_both();
+                    status_label.set_text(&format!(
+                        "Source: Mouse (Eraser) | Pressure: 0.50 | Zoom: {} | Strokes: {}",
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                    queue_both();
+                } else {
+                    drag_erasing.set(false);
+                    let world_width = pen_screen_width.get() / zoom;
+                    canvas_state.borrow_mut().begin_stroke_colored(
+                        world_width,
+                        active_color.get(),
+                        world_pt,
+                        0.5,
+                    );
+
+                    let stroke_count = canvas_state.borrow().stroke_count() + 1;
+                    status_label.set_text(&format!(
+                        "Source: Mouse | Pressure: 0.50 | Zoom: {} | Strokes: {}",
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                    queue_both();
+                }
             }
         });
     }
@@ -915,18 +1250,17 @@ fn build_ui(app: &Application) {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
-        let space_held = Rc::clone(&space_held);
+        let status_label = status_label.clone();
         let last_pan_offset = Rc::clone(&last_pan_offset);
+        let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_panning = Rc::clone(&drag_panning);
 
         drag.connect_drag_update(move |gesture, offset_x, offset_y| {
             if !is_pointer_fallback(gesture) {
                 return;
             }
 
-            let button = gesture.current_button();
-            let is_panning = button == 2 || button == 3 || space_held.get();
-
-            if is_panning {
+            if drag_panning.get() {
                 let (prev_x, prev_y) = last_pan_offset.get();
                 let dx = offset_x - prev_x;
                 let dy = offset_y - prev_y;
@@ -942,10 +1276,26 @@ fn build_ui(app: &Application) {
                 let vw = gl_area.width() as f64;
                 let vh = gl_area.height() as f64;
                 let world_pt = state.camera.screen_to_world(x, y, vw, vh);
+                let zoom = state.camera.zoom;
                 drop(state);
 
-                canvas_state.borrow_mut().append_point(world_pt, 0.5);
-                queue_both();
+                if drag_erasing.get() {
+                    let erased = canvas_state
+                        .borrow_mut()
+                        .erase_at(world_pt, ERASER_SCREEN_RADIUS / zoom);
+                    if erased > 0 {
+                        let stroke_count = canvas_state.borrow().stroke_count();
+                        status_label.set_text(&format!(
+                            "Source: Mouse (Eraser) | Pressure: 0.50 | Zoom: {} | Strokes: {}",
+                            format_zoom(zoom),
+                            stroke_count
+                        ));
+                        queue_both();
+                    }
+                } else {
+                    canvas_state.borrow_mut().append_point(world_pt, 0.5);
+                    queue_both();
+                }
             }
         });
     }
@@ -954,19 +1304,34 @@ fn build_ui(app: &Application) {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
         let queue_both = Rc::clone(&queue_both);
+        let sync_history_buttons = Rc::clone(&sync_history_buttons);
         let status_label = status_label.clone();
-        let space_held = Rc::clone(&space_held);
+        let drag_erasing = Rc::clone(&drag_erasing);
+        let drag_panning = Rc::clone(&drag_panning);
 
         drag.connect_drag_end(move |gesture, offset_x, offset_y| {
             if !is_pointer_fallback(gesture) {
                 return;
             }
 
-            let button = gesture.current_button();
-            let is_panning = button == 2 || button == 3 || space_held.get();
+            if !drag_panning.get() {
+                if drag_erasing.get() {
+                    canvas_state.borrow_mut().end_erase();
+                    drag_erasing.set(false);
+                    sync_history_buttons();
 
-            if !is_panning {
-                if let Some((start_x, start_y)) = gesture.start_point() {
+                    let state = canvas_state.borrow();
+                    let zoom = state.camera.zoom;
+                    let stroke_count = state.stroke_count();
+                    drop(state);
+
+                    status_label.set_text(&format!(
+                        "Source: Mouse (Eraser) | Pressure: 0.50 | Zoom: {} | Strokes: {}",
+                        format_zoom(zoom),
+                        stroke_count
+                    ));
+                    queue_both();
+                } else if let Some((start_x, start_y)) = gesture.start_point() {
                     let x = start_x + offset_x;
                     let y = start_y + offset_y;
 
@@ -982,8 +1347,9 @@ fn build_ui(app: &Application) {
                         c.append_point(world_pt, 0.5);
                         c.end_stroke();
                     }
+                    sync_history_buttons();
 
-                    let stroke_count = canvas_state.borrow().strokes.len();
+                    let stroke_count = canvas_state.borrow().stroke_count();
                     status_label.set_text(&format!(
                         "Source: Mouse | Pressure: 0.50 | Zoom: {} | Strokes: {}",
                         format_zoom(zoom),
@@ -993,6 +1359,7 @@ fn build_ui(app: &Application) {
                     queue_both();
                 }
             }
+            drag_panning.set(false);
         });
     }
 
@@ -1016,7 +1383,7 @@ fn build_ui(app: &Application) {
             let mut state = canvas_state.borrow_mut();
             state.camera.zoom_at_screen_point(factor, cx, cy, vw, vh);
             let zoom = state.camera.zoom;
-            let stroke_count = state.strokes.len();
+            let stroke_count = state.stroke_count();
             drop(state);
 
             queue_both();
@@ -1064,7 +1431,7 @@ fn build_ui(app: &Application) {
                     .camera
                     .zoom_at_screen_point(factor, center.0, center.1, vw, vh);
                 let zoom = state.camera.zoom;
-                let stroke_count = state.strokes.len();
+                let stroke_count = state.stroke_count();
                 drop(state);
 
                 queue_both();
@@ -1108,9 +1475,52 @@ fn build_ui(app: &Application) {
     let key_controller = EventControllerKey::new();
     {
         let space_held = Rc::clone(&space_held);
-        key_controller.connect_key_pressed(move |_controller, keyval, _keycode, _state| {
+        let perform_undo = Rc::clone(&perform_undo);
+        let perform_redo = Rc::clone(&perform_redo);
+        let pen_btn = pen_btn.clone();
+        let eraser_btn = eraser_btn.clone();
+        let color_btns = color_btns.clone();
+
+        key_controller.connect_key_pressed(move |_controller, keyval, _keycode, state| {
+            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+
+            if ctrl {
+                if (keyval == gdk::Key::z || keyval == gdk::Key::Z) && !shift {
+                    perform_undo();
+                    return glib::Propagation::Stop;
+                }
+                if keyval == gdk::Key::y
+                    || keyval == gdk::Key::Y
+                    || ((keyval == gdk::Key::z || keyval == gdk::Key::Z) && shift)
+                {
+                    perform_redo();
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+
             if keyval == gdk::Key::space {
                 space_held.set(true);
+                glib::Propagation::Stop
+            } else if keyval == gdk::Key::p || keyval == gdk::Key::P {
+                pen_btn.set_active(true);
+                glib::Propagation::Stop
+            } else if keyval == gdk::Key::e || keyval == gdk::Key::E {
+                eraser_btn.set_active(true);
+                glib::Propagation::Stop
+            } else if let Some(idx) = match keyval {
+                gdk::Key::_1 => Some(0),
+                gdk::Key::_2 => Some(1),
+                gdk::Key::_3 => Some(2),
+                gdk::Key::_4 => Some(3),
+                gdk::Key::_5 => Some(4),
+                gdk::Key::_6 => Some(5),
+                _ => None,
+            } {
+                if let Some(btn) = color_btns.get(idx) {
+                    btn.set_active(true);
+                }
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
@@ -1125,7 +1535,10 @@ fn build_ui(app: &Application) {
         let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
-        key_controller.connect_key_released(move |_controller, keyval, _keycode, _state| {
+        key_controller.connect_key_released(move |_controller, keyval, _keycode, state| {
+            if state.contains(gdk::ModifierType::CONTROL_MASK) {
+                return;
+            }
             if keyval == gdk::Key::space {
                 space_held.set(false);
             } else {
@@ -1152,7 +1565,7 @@ fn build_ui(app: &Application) {
 
                 if handled {
                     let zoom = state.camera.zoom;
-                    let stroke_count = state.strokes.len();
+                    let stroke_count = state.stroke_count();
                     drop(state);
                     queue_both();
                     status_label.set_text(&format!(

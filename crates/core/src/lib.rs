@@ -97,20 +97,76 @@ impl rstar::RTreeObject for StrokeRTreeEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrokeColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl StrokeColor {
+    pub const BLACK: Self = Self {
+        r: 0.10,
+        g: 0.10,
+        b: 0.10,
+    };
+    pub const BLUE: Self = Self {
+        r: 0.11,
+        g: 0.37,
+        b: 0.84,
+    };
+    pub const RED: Self = Self {
+        r: 0.85,
+        g: 0.17,
+        b: 0.17,
+    };
+    pub const GREEN: Self = Self {
+        r: 0.12,
+        g: 0.55,
+        b: 0.27,
+    };
+    pub const ORANGE: Self = Self {
+        r: 0.91,
+        g: 0.48,
+        b: 0.08,
+    };
+    pub const PURPLE: Self = Self {
+        r: 0.49,
+        g: 0.23,
+        b: 0.93,
+    };
+
+    pub const fn new(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b }
+    }
+}
+
+impl Default for StrokeColor {
+    fn default() -> Self {
+        Self::BLACK
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stroke {
     pub id: u64,
     pub points: Vec<StrokePoint>,
     pub base_width: f64,
+    pub color: StrokeColor,
     pub bounds: Option<BBox>,
 }
 
 impl Stroke {
     pub fn new(base_width: f64) -> Self {
+        Self::with_color(base_width, StrokeColor::default())
+    }
+
+    pub fn with_color(base_width: f64, color: StrokeColor) -> Self {
         Self {
             id: 0,
             points: Vec::new(),
             base_width,
+            color,
             bounds: None,
         }
     }
@@ -123,6 +179,51 @@ impl Stroke {
         } else {
             self.bounds = Some(BBox::from_point(pos));
         }
+    }
+
+    pub fn hit_test(&self, pos: WorldPoint, eraser_radius: f64) -> bool {
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        let max_stroke_r = 0.75 * self.base_width;
+        let reach = eraser_radius + max_stroke_r;
+        if pos.x < bounds.min_x - reach
+            || pos.x > bounds.max_x + reach
+            || pos.y < bounds.min_y - reach
+            || pos.y > bounds.max_y + reach
+        {
+            return false;
+        }
+
+        if self.points.len() == 1 {
+            let pt = self.points[0];
+            let stroke_r = 0.5 * self.base_width * (0.2 + 1.3 * pt.pressure as f64);
+            let dist = (pos.x - pt.pos.x).hypot(pos.y - pt.pos.y);
+            return dist <= eraser_radius + stroke_r;
+        }
+
+        for seg in self.points.windows(2) {
+            let p0 = seg[0];
+            let p1 = seg[1];
+            let dx = p1.pos.x - p0.pos.x;
+            let dy = p1.pos.y - p0.pos.y;
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq <= f64::EPSILON {
+                0.0
+            } else {
+                (((pos.x - p0.pos.x) * dx + (pos.y - p0.pos.y) * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let proj_x = p0.pos.x + t * dx;
+            let proj_y = p0.pos.y + t * dy;
+            let dist = (pos.x - proj_x).hypot(pos.y - proj_y);
+            let pressure = p0.pressure as f64 + t * (p1.pressure as f64 - p0.pressure as f64);
+            let stroke_r = 0.5 * self.base_width * (0.2 + 1.3 * pressure);
+            if dist <= eraser_radius + stroke_r {
+                return true;
+            }
+        }
+
+        false
     }
 }
 
@@ -220,6 +321,13 @@ impl Camera {
     }
 }
 
+#[derive(Debug, Clone)]
+enum UndoAction {
+    AddStroke(Stroke),
+    EraseStrokes(Vec<Stroke>),
+    Clear(Vec<Stroke>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CanvasState {
     pub strokes: Vec<Option<Stroke>>,
@@ -228,6 +336,9 @@ pub struct CanvasState {
     pub next_id: u64,
     pub active_stroke: Option<Stroke>,
     pub camera: Camera,
+    undo_stack: Vec<UndoAction>,
+    redo_stack: Vec<UndoAction>,
+    pending_erase: Option<Vec<Stroke>>,
 }
 
 impl CanvasState {
@@ -243,19 +354,18 @@ impl CanvasState {
         self.strokes.iter().flatten()
     }
 
-    pub fn add_completed_stroke(&mut self, mut stroke: Stroke) -> u64 {
-        if stroke.points.is_empty() {
-            return 0;
-        }
-        let id = if self.next_id == 0 {
+    fn allocate_id(&mut self) -> u64 {
+        if self.next_id == 0 {
             self.next_id = 1;
-            self.next_id
-        } else {
-            let id = self.next_id;
-            self.next_id += 1;
-            id
-        };
-        stroke.id = id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn insert_stroke_with_id(&mut self, stroke: Stroke) {
+        let id = stroke.id;
+        self.next_id = self.next_id.max(id + 1);
 
         let bounds = stroke.bounds.unwrap_or(BBox {
             min_x: 0.0,
@@ -280,11 +390,33 @@ impl CanvasState {
         let entry = StrokeRTreeEntry { id, slot, min, max };
         self.rtree.insert(entry);
         self.active_count += 1;
+    }
+
+    pub fn add_completed_stroke(&mut self, mut stroke: Stroke) -> u64 {
+        if stroke.points.is_empty() {
+            return 0;
+        }
+        let id = self.allocate_id();
+        stroke.id = id;
+        let saved = stroke.clone();
+        self.insert_stroke_with_id(stroke);
+        self.undo_stack.push(UndoAction::AddStroke(saved));
+        self.redo_stack.clear();
         id
     }
 
     pub fn begin_stroke(&mut self, base_width: f64, pos: WorldPoint, pressure: f32) {
-        let mut stroke = Stroke::new(base_width);
+        self.begin_stroke_colored(base_width, StrokeColor::default(), pos, pressure);
+    }
+
+    pub fn begin_stroke_colored(
+        &mut self,
+        base_width: f64,
+        color: StrokeColor,
+        pos: WorldPoint,
+        pressure: f32,
+    ) {
+        let mut stroke = Stroke::with_color(base_width, color);
         stroke.push_point(pos, pressure);
         self.active_stroke = Some(stroke);
     }
@@ -298,6 +430,54 @@ impl CanvasState {
     pub fn end_stroke(&mut self) {
         if let Some(stroke) = self.active_stroke.take() {
             self.add_completed_stroke(stroke);
+        }
+    }
+
+    pub fn begin_erase(&mut self) {
+        self.pending_erase = Some(Vec::new());
+    }
+
+    pub fn erase_at(&mut self, pos: WorldPoint, radius_world: f64) -> usize {
+        let env = rstar::AABB::from_corners(
+            [pos.x - radius_world, pos.y - radius_world],
+            [pos.x + radius_world, pos.y + radius_world],
+        );
+
+        let hit_ids: Vec<u64> = self
+            .rtree
+            .locate_in_envelope_intersecting(&env)
+            .filter_map(|entry| {
+                let stroke = self.strokes.get(entry.slot).and_then(|s| s.as_ref())?;
+                if stroke.hit_test(pos, radius_world) {
+                    Some(entry.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut erased_count = 0;
+        for id in hit_ids {
+            if let Some(removed) = self.remove_stroke(id) {
+                erased_count += 1;
+                if let Some(batch) = &mut self.pending_erase {
+                    batch.push(removed);
+                } else {
+                    self.undo_stack
+                        .push(UndoAction::EraseStrokes(vec![removed]));
+                    self.redo_stack.clear();
+                }
+            }
+        }
+        erased_count
+    }
+
+    pub fn end_erase(&mut self) {
+        if let Some(batch) = self.pending_erase.take() {
+            if !batch.is_empty() {
+                self.undo_stack.push(UndoAction::EraseStrokes(batch));
+                self.redo_stack.clear();
+            }
         }
     }
 
@@ -319,11 +499,73 @@ impl CanvasState {
     }
 
     pub fn clear(&mut self) {
-        self.strokes.clear();
+        let cleared: Vec<Stroke> = self.strokes.iter_mut().filter_map(Option::take).collect();
         self.rtree = rstar::RTree::new();
         self.active_count = 0;
-        self.next_id = 0;
         self.active_stroke = None;
+        self.pending_erase = None;
+        if !cleared.is_empty() {
+            self.undo_stack.push(UndoAction::Clear(cleared));
+            self.redo_stack.clear();
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(action) = self.undo_stack.pop() else {
+            return false;
+        };
+        match action {
+            UndoAction::AddStroke(stroke) => {
+                self.remove_stroke(stroke.id);
+                self.redo_stack.push(UndoAction::AddStroke(stroke));
+            }
+            UndoAction::EraseStrokes(strokes) => {
+                for s in &strokes {
+                    self.insert_stroke_with_id(s.clone());
+                }
+                self.redo_stack.push(UndoAction::EraseStrokes(strokes));
+            }
+            UndoAction::Clear(strokes) => {
+                for s in &strokes {
+                    self.insert_stroke_with_id(s.clone());
+                }
+                self.redo_stack.push(UndoAction::Clear(strokes));
+            }
+        }
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(action) = self.redo_stack.pop() else {
+            return false;
+        };
+        match action {
+            UndoAction::AddStroke(stroke) => {
+                self.insert_stroke_with_id(stroke.clone());
+                self.undo_stack.push(UndoAction::AddStroke(stroke));
+            }
+            UndoAction::EraseStrokes(strokes) => {
+                for s in &strokes {
+                    self.remove_stroke(s.id);
+                }
+                self.undo_stack.push(UndoAction::EraseStrokes(strokes));
+            }
+            UndoAction::Clear(strokes) => {
+                for s in &strokes {
+                    self.remove_stroke(s.id);
+                }
+                self.undo_stack.push(UndoAction::Clear(strokes));
+            }
+        }
+        true
     }
 
     pub fn query_viewport(&self, viewport: BBox) -> impl Iterator<Item = &Stroke> {
@@ -656,5 +898,97 @@ mod tests {
             query_count < 10_000,
             "Query should return subset, got {query_count}"
         );
+    }
+
+    #[test]
+    fn test_stroke_color() {
+        assert_eq!(StrokeColor::default(), StrokeColor::BLACK);
+
+        let mut state = CanvasState::new();
+        state.begin_stroke_colored(4.0, StrokeColor::RED, WorldPoint::new(1.0, 2.0), 0.5);
+        state.append_point(WorldPoint::new(10.0, 20.0), 0.8);
+        state.end_stroke();
+
+        let stroke = state.strokes_iter().next().unwrap();
+        assert_eq!(stroke.color, StrokeColor::RED);
+
+        let default_stroke = Stroke::new(2.0);
+        assert_eq!(default_stroke.color, StrokeColor::BLACK);
+    }
+
+    #[test]
+    fn test_eraser_hit_test_u_shape() {
+        let mut u_stroke = Stroke::new(4.0);
+        // U-shape: (0,0) -> (0,100) -> (100,100) -> (100,0)
+        u_stroke.push_point(WorldPoint::new(0.0, 0.0), 0.5);
+        u_stroke.push_point(WorldPoint::new(0.0, 100.0), 0.5);
+        u_stroke.push_point(WorldPoint::new(100.0, 100.0), 0.5);
+        u_stroke.push_point(WorldPoint::new(100.0, 0.0), 0.5);
+
+        // Center of U concavity is inside BBox, but far from every segment
+        assert!(!u_stroke.hit_test(WorldPoint::new(50.0, 30.0), 10.0));
+
+        // Near bottom segment of U
+        assert!(u_stroke.hit_test(WorldPoint::new(50.0, 95.0), 10.0));
+        // Near left vertical segment of U
+        assert!(u_stroke.hit_test(WorldPoint::new(5.0, 50.0), 10.0));
+    }
+
+    #[test]
+    fn test_eraser_and_undo_redo() {
+        let mut state = CanvasState::new();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+
+        // Draw stroke 1 (Blue)
+        state.begin_stroke_colored(4.0, StrokeColor::BLUE, WorldPoint::new(0.0, 0.0), 0.5);
+        state.append_point(WorldPoint::new(20.0, 0.0), 0.5);
+        state.end_stroke();
+
+        // Draw stroke 2 (Green)
+        state.begin_stroke_colored(4.0, StrokeColor::GREEN, WorldPoint::new(0.0, 50.0), 0.5);
+        state.append_point(WorldPoint::new(20.0, 50.0), 0.5);
+        state.end_stroke();
+
+        assert_eq!(state.stroke_count(), 2);
+        assert!(state.can_undo());
+        let ids: Vec<u64> = state.strokes_iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
+        // Undo stroke 2
+        assert!(state.undo());
+        assert_eq!(state.stroke_count(), 1);
+        assert!(state.can_redo());
+
+        // Redo stroke 2 -> restores original ID and color
+        assert!(state.redo());
+        assert_eq!(state.stroke_count(), 2);
+        assert!(!state.can_redo());
+        let restored = state.strokes_iter().find(|s| s.id == ids[1]).unwrap();
+        assert_eq!(restored.color, StrokeColor::GREEN);
+
+        // Erase batch removing both strokes
+        state.begin_erase();
+        assert_eq!(state.erase_at(WorldPoint::new(10.0, 0.0), 5.0), 1);
+        assert_eq!(state.erase_at(WorldPoint::new(10.0, 50.0), 5.0), 1);
+        state.end_erase();
+        assert_eq!(state.stroke_count(), 0);
+
+        // Undo erase batch restores both with original IDs
+        assert!(state.undo());
+        assert_eq!(state.stroke_count(), 2);
+        assert!(state.strokes_iter().any(|s| s.id == ids[0]));
+        assert!(state.strokes_iter().any(|s| s.id == ids[1]));
+
+        // Clear and undo/redo clear
+        state.clear();
+        assert_eq!(state.stroke_count(), 0);
+        assert!(state.undo());
+        assert_eq!(state.stroke_count(), 2);
+        assert!(state.strokes_iter().any(|s| s.id == ids[0]));
+        assert!(state.strokes_iter().any(|s| s.id == ids[1]));
+        assert!(state.redo());
+        assert_eq!(state.stroke_count(), 0);
     }
 }

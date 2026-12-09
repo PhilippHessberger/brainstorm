@@ -537,7 +537,7 @@ impl GpuRenderer {
                             } else if config.color_by_lod || lod_reference.is_some() {
                                 [0.1, 0.55, 0.2, alpha]
                             } else {
-                                [0.1, 0.1, 0.1, alpha]
+                                [stroke.color.r, stroke.color.g, stroke.color.b, alpha]
                             }
                         }
                     };
@@ -652,7 +652,7 @@ impl GpuRenderer {
                             } else if config.color_by_lod || lod_reference.is_some() {
                                 [0.1, 0.55, 0.2, alpha]
                             } else {
-                                [0.1, 0.1, 0.1, alpha]
+                                [stroke.color.r, stroke.color.g, stroke.color.b, alpha]
                             }
                         }
                     };
