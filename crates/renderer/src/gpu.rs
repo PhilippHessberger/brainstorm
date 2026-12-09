@@ -1,9 +1,9 @@
-use brainstorm_core::{CanvasState, Stroke, WorldPoint};
+use brainstorm_core::{BBox, Camera, CanvasState, Stroke, WorldPoint};
 use glow::HasContext;
 
 use crate::{
-    adaptive_grid_spacing, classify_stroke_lod, clip_segment_to_rect, clip_thick_segment_to_rect,
-    StrokeLod,
+    adaptive_grid_spacing, classify_stroke_lod_with_config, clip_segment_to_rect,
+    clip_thick_segment_to_rect, RenderConfig, RenderStats, StrokeLod,
 };
 
 #[repr(C)]
@@ -289,7 +289,32 @@ impl GpuRenderer {
         logical_w: f64,
         logical_h: f64,
         scale_factor: i32,
-    ) {
+    ) -> RenderStats {
+        self.render_with_options(
+            state,
+            None,
+            None,
+            &RenderConfig::default(),
+            logical_w,
+            logical_h,
+            scale_factor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_options(
+        &mut self,
+        state: &CanvasState,
+        camera_override: Option<&Camera>,
+        highlight_viewport: Option<BBox>,
+        config: &RenderConfig,
+        logical_w: f64,
+        logical_h: f64,
+        scale_factor: i32,
+    ) -> RenderStats {
+        let mut stats = RenderStats::default();
+        let camera = camera_override.unwrap_or(&state.camera);
+
         unsafe {
             let gl = &self.gl;
             gl.viewport(
@@ -305,47 +330,52 @@ impl GpuRenderer {
             // -----------------------------------------------------------------
             // Pass 1: Dot-Grid
             // -----------------------------------------------------------------
-            gl.use_program(Some(self.grid_program));
+            if !config.show_grid {
+                gl.clear_color(1.0, 1.0, 1.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            } else {
+                gl.use_program(Some(self.grid_program));
 
-            let camera = &state.camera;
-            let fine_spacing = adaptive_grid_spacing(camera.zoom, 24.0);
-            let coarse_spacing = fine_spacing * 10.0;
-            let fine_px = (fine_spacing * camera.zoom) as f32;
-            let coarse_px = (coarse_spacing * camera.zoom) as f32;
+                let fine_spacing = adaptive_grid_spacing(camera.zoom, 24.0);
+                let coarse_spacing = fine_spacing * 10.0;
+                let fine_px = (fine_spacing * camera.zoom) as f32;
+                let coarse_px = (coarse_spacing * camera.zoom) as f32;
 
-            let fine_alpha = ((fine_px - 24.0) / 100.0).clamp(0.0, 1.0) * 0.35;
-            let coarse_alpha = 0.45f32;
+                let fine_alpha = ((fine_px - 24.0) / 100.0).clamp(0.0, 1.0) * 0.35;
+                let coarse_alpha = 0.45f32;
 
-            let (ox, oy) = camera.world_to_screen(WorldPoint::new(0.0, 0.0), logical_w, logical_h);
-            let origin_fine_x = ox.rem_euclid(fine_spacing * camera.zoom) as f32;
-            let origin_fine_y = oy.rem_euclid(fine_spacing * camera.zoom) as f32;
-            let origin_coarse_x = ox.rem_euclid(coarse_spacing * camera.zoom) as f32;
-            let origin_coarse_y = oy.rem_euclid(coarse_spacing * camera.zoom) as f32;
+                let (ox, oy) =
+                    camera.world_to_screen(WorldPoint::new(0.0, 0.0), logical_w, logical_h);
+                let origin_fine_x = ox.rem_euclid(fine_spacing * camera.zoom) as f32;
+                let origin_fine_y = oy.rem_euclid(fine_spacing * camera.zoom) as f32;
+                let origin_coarse_x = ox.rem_euclid(coarse_spacing * camera.zoom) as f32;
+                let origin_coarse_y = oy.rem_euclid(coarse_spacing * camera.zoom) as f32;
 
-            gl.uniform_2_f32(
-                Some(&self.grid_locs.u_viewport),
-                logical_w as f32,
-                logical_h as f32,
-            );
-            gl.uniform_1_f32(Some(&self.grid_locs.u_scale), scale_factor as f32);
-            gl.uniform_1_f32(Some(&self.grid_locs.u_fine_px), fine_px);
-            gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_px), coarse_px);
-            gl.uniform_2_f32(
-                Some(&self.grid_locs.u_origin_fine),
-                origin_fine_x,
-                origin_fine_y,
-            );
-            gl.uniform_2_f32(
-                Some(&self.grid_locs.u_origin_coarse),
-                origin_coarse_x,
-                origin_coarse_y,
-            );
-            gl.uniform_1_f32(Some(&self.grid_locs.u_fine_alpha), fine_alpha);
-            gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_alpha), coarse_alpha);
+                gl.uniform_2_f32(
+                    Some(&self.grid_locs.u_viewport),
+                    logical_w as f32,
+                    logical_h as f32,
+                );
+                gl.uniform_1_f32(Some(&self.grid_locs.u_scale), scale_factor as f32);
+                gl.uniform_1_f32(Some(&self.grid_locs.u_fine_px), fine_px);
+                gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_px), coarse_px);
+                gl.uniform_2_f32(
+                    Some(&self.grid_locs.u_origin_fine),
+                    origin_fine_x,
+                    origin_fine_y,
+                );
+                gl.uniform_2_f32(
+                    Some(&self.grid_locs.u_origin_coarse),
+                    origin_coarse_x,
+                    origin_coarse_y,
+                );
+                gl.uniform_1_f32(Some(&self.grid_locs.u_fine_alpha), fine_alpha);
+                gl.uniform_1_f32(Some(&self.grid_locs.u_coarse_alpha), coarse_alpha);
 
-            gl.bind_vertex_array(Some(self.grid_vao));
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_vertex_array(None);
+                gl.bind_vertex_array(Some(self.grid_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.bind_vertex_array(None);
+            }
 
             // -----------------------------------------------------------------
             // Pass 2 & 3: Strokes (Collect & Render)
@@ -360,23 +390,45 @@ impl GpuRenderer {
                     return;
                 }
 
+                stats.strokes_total += 1;
+
                 let min_segment_px = match min_seg_px_override {
-                    Some(val) => val,
-                    None => match classify_stroke_lod(stroke, camera, &viewport_world) {
-                        StrokeLod::Culled => return,
+                    Some(val) => {
+                        stats.strokes_full += 1;
+                        val
+                    }
+                    None => match classify_stroke_lod_with_config(
+                        stroke,
+                        camera,
+                        &viewport_world,
+                        config,
+                    ) {
+                        StrokeLod::Culled => {
+                            stats.strokes_culled += 1;
+                            return;
+                        }
                         StrokeLod::DotHint => {
+                            stats.strokes_dot_hint += 1;
                             let pt = stroke.points[0];
                             let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
+                            let color = if config.color_by_lod {
+                                [0.15, 0.45, 0.95, 0.85]
+                            } else {
+                                [0.25, 0.45, 0.75, 0.55]
+                            };
                             self.instances.push(CapsuleInstance {
                                 p0: [sx as f32, sy as f32],
                                 p1: [sx as f32, sy as f32],
                                 r0: 1.8,
                                 r1: 1.8,
-                                color: [0.25, 0.45, 0.75, 0.55],
+                                color,
                             });
                             return;
                         }
-                        StrokeLod::Full { min_segment_px } => min_segment_px,
+                        StrokeLod::Full { min_segment_px } => {
+                            stats.strokes_full += 1;
+                            min_segment_px
+                        }
                     },
                 };
 
@@ -394,7 +446,9 @@ impl GpuRenderer {
                         continue;
                     }
 
-                    let (prev_x, prev_y) = last_screen_pt.unwrap();
+                    let Some((prev_x, prev_y)) = last_screen_pt else {
+                        continue;
+                    };
                     let dist = (sx - prev_x).hypot(sy - prev_y);
 
                     if min_seg_px_override.is_none()
@@ -413,9 +467,15 @@ impl GpuRenderer {
 
                     let raw_max_r = r0.max(r1);
                     let alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
-                    let color = [0.1, 0.1, 0.1, alpha];
+                    let default_color = [0.1, 0.1, 0.1, alpha];
+                    let poly_color = if config.color_by_lod {
+                        [0.9, 0.4, 0.05, alpha]
+                    } else {
+                        default_color
+                    };
+                    let capsule_color = default_color;
 
-                    if raw_max_r > 50_000.0 {
+                    if raw_max_r > config.mega_poly_radius_px {
                         if let Some(poly) = clip_thick_segment_to_rect(
                             x0,
                             y0,
@@ -435,15 +495,15 @@ impl GpuRenderer {
                                     let p2 = slice[j + 1];
                                     self.poly_verts.push(PolyVertex {
                                         pos: [p0.0 as f32, p0.1 as f32],
-                                        color,
+                                        color: poly_color,
                                     });
                                     self.poly_verts.push(PolyVertex {
                                         pos: [p1.0 as f32, p1.1 as f32],
-                                        color,
+                                        color: poly_color,
                                     });
                                     self.poly_verts.push(PolyVertex {
                                         pos: [p2.0 as f32, p2.1 as f32],
-                                        color,
+                                        color: poly_color,
                                     });
                                 }
                             }
@@ -499,7 +559,7 @@ impl GpuRenderer {
                                 p1: [cx1 as f32, cy1 as f32],
                                 r0: r0_draw,
                                 r1: r1_draw,
-                                color,
+                                color: capsule_color,
                             });
                         }
                     }
@@ -512,16 +572,59 @@ impl GpuRenderer {
                     let pt = stroke.points[0];
                     let (sx, sy) = camera.world_to_screen(pt.pos, logical_w, logical_h);
                     let r =
-                        (0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64))
-                            .max(0.25) as f32;
-                    let alpha = ((r * 2.0) / 0.5).clamp(0.04, 1.0);
-                    self.instances.push(CapsuleInstance {
-                        p0: [sx as f32, sy as f32],
-                        p1: [sx as f32, sy as f32],
-                        r0: r,
-                        r1: r,
-                        color: [0.1, 0.1, 0.1, alpha],
-                    });
+                        0.5 * stroke.base_width * camera.zoom * (0.2 + 1.3 * pt.pressure as f64);
+                    let raw_max_r = r;
+                    let alpha = ((raw_max_r * 2.0) / 0.5).clamp(0.04, 1.0) as f32;
+                    let default_color = [0.1, 0.1, 0.1, alpha];
+                    let poly_color = if config.color_by_lod {
+                        [0.9, 0.4, 0.05, alpha]
+                    } else {
+                        default_color
+                    };
+
+                    if raw_max_r > config.mega_poly_radius_px {
+                        if let Some(poly) = clip_thick_segment_to_rect(
+                            sx,
+                            sy,
+                            sx,
+                            sy,
+                            raw_max_r * 2.0,
+                            0.0,
+                            0.0,
+                            logical_w,
+                            logical_h,
+                        ) {
+                            let slice = poly.as_slice();
+                            if slice.len() >= 3 {
+                                let p0 = slice[0];
+                                for j in 1..(slice.len() - 1) {
+                                    let p1 = slice[j];
+                                    let p2 = slice[j + 1];
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p0.0 as f32, p0.1 as f32],
+                                        color: poly_color,
+                                    });
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p1.0 as f32, p1.1 as f32],
+                                        color: poly_color,
+                                    });
+                                    self.poly_verts.push(PolyVertex {
+                                        pos: [p2.0 as f32, p2.1 as f32],
+                                        color: poly_color,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        let r_draw = r.max(0.25) as f32;
+                        self.instances.push(CapsuleInstance {
+                            p0: [sx as f32, sy as f32],
+                            p1: [sx as f32, sy as f32],
+                            r0: r_draw,
+                            r1: r_draw,
+                            color: default_color,
+                        });
+                    }
                 }
             };
 
@@ -531,6 +634,61 @@ impl GpuRenderer {
 
             if let Some(active) = &state.active_stroke {
                 process_stroke(active, Some(0.0));
+            }
+
+            // Viewport Highlight Rahmen (`highlight_viewport: Option<BBox>`)
+            if let Some(hv) = highlight_viewport {
+                let tl = camera.world_to_screen(
+                    WorldPoint::new(hv.min_x, hv.min_y),
+                    logical_w,
+                    logical_h,
+                );
+                let tr = camera.world_to_screen(
+                    WorldPoint::new(hv.max_x, hv.min_y),
+                    logical_w,
+                    logical_h,
+                );
+                let br = camera.world_to_screen(
+                    WorldPoint::new(hv.max_x, hv.max_y),
+                    logical_w,
+                    logical_h,
+                );
+                let bl = camera.world_to_screen(
+                    WorldPoint::new(hv.min_x, hv.max_y),
+                    logical_w,
+                    logical_h,
+                );
+
+                let frame_color = [0.9, 0.15, 0.15, 0.9];
+                let frame_r = 1.5;
+
+                let edges = [(tl, tr), (tr, br), (br, bl), (bl, tl)];
+
+                for (p0, p1) in edges {
+                    self.instances.push(CapsuleInstance {
+                        p0: [p0.0 as f32, p0.1 as f32],
+                        p1: [p1.0 as f32, p1.1 as f32],
+                        r0: frame_r,
+                        r1: frame_r,
+                        color: frame_color,
+                    });
+                }
+
+                let frame_w = (tr.0 - tl.0).abs();
+                let frame_h = (bl.1 - tl.1).abs();
+                if frame_w < 4.0 || frame_h < 4.0 {
+                    let cx = (hv.min_x + hv.max_x) * 0.5;
+                    let cy = (hv.min_y + hv.max_y) * 0.5;
+                    let (csx, csy) =
+                        camera.world_to_screen(WorldPoint::new(cx, cy), logical_w, logical_h);
+                    self.instances.push(CapsuleInstance {
+                        p0: [csx as f32, csy as f32],
+                        p1: [csx as f32, csy as f32],
+                        r0: 4.0,
+                        r1: 4.0,
+                        color: frame_color,
+                    });
+                }
             }
 
             // Render Capsule Instances
@@ -576,6 +734,10 @@ impl GpuRenderer {
                 gl.bind_vertex_array(None);
                 gl.bind_buffer(glow::ARRAY_BUFFER, None);
             }
+
+            stats.capsule_instances = self.instances.len();
+            stats.poly_triangles = self.poly_verts.len() / 3;
+            stats
         }
     }
 

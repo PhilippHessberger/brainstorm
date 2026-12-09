@@ -15,6 +15,39 @@ impl ScreenPoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderConfig {
+    pub cull_px: f64,
+    pub dot_hint_px: f64,
+    pub min_segment_px: f64,
+    pub mega_poly_radius_px: f64,
+    pub show_grid: bool,
+    pub color_by_lod: bool,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            cull_px: 0.5,
+            dot_hint_px: 2.5,
+            min_segment_px: 1.5,
+            mega_poly_radius_px: 50_000.0,
+            show_grid: true,
+            color_by_lod: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    pub strokes_total: usize,
+    pub strokes_culled: usize,
+    pub strokes_dot_hint: usize,
+    pub strokes_full: usize,
+    pub capsule_instances: usize,
+    pub poly_triangles: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StrokeLod {
     /// Outside viewport or too small to draw.
     Culled,
@@ -25,7 +58,12 @@ pub enum StrokeLod {
     Full { min_segment_px: f64 },
 }
 
-pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BBox) -> StrokeLod {
+pub fn classify_stroke_lod_with_config(
+    stroke: &Stroke,
+    camera: &Camera,
+    viewport_world: &BBox,
+    config: &RenderConfig,
+) -> StrokeLod {
     let bbox = match stroke.bounds {
         Some(b) => b,
         None => return StrokeLod::Culled,
@@ -45,17 +83,21 @@ pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BB
 
     let screen_extent = (bbox.width().max(bbox.height()) + stroke.base_width) * camera.zoom;
 
-    if screen_extent < 0.5 {
+    if screen_extent < config.cull_px {
         return StrokeLod::Culled;
     }
 
-    if screen_extent < 2.5 {
+    if screen_extent < config.dot_hint_px {
         return StrokeLod::DotHint;
     }
 
     StrokeLod::Full {
-        min_segment_px: 1.5,
+        min_segment_px: config.min_segment_px,
     }
+}
+
+pub fn classify_stroke_lod(stroke: &Stroke, camera: &Camera, viewport_world: &BBox) -> StrokeLod {
+    classify_stroke_lod_with_config(stroke, camera, viewport_world, &RenderConfig::default())
 }
 
 /// Stack-allocated clipped convex polygon (at most 12 vertices, zero heap allocations).

@@ -1,11 +1,13 @@
-use brainstorm_core::CanvasState;
+use brainstorm_core::{Camera, CanvasState};
 use brainstorm_renderer::gpu::GpuRenderer;
+use brainstorm_renderer::RenderConfig;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Application, ApplicationWindow, Button, EventControllerKey, EventControllerMotion,
-    EventControllerScroll, EventControllerScrollFlags, GLArea, GestureDrag, GestureStylus,
-    GestureZoom, HeaderBar, Label,
+    glib, Application, ApplicationWindow, Button, CheckButton, EventControllerKey,
+    EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, Frame, GLArea,
+    GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label, Orientation, SpinButton,
+    ToggleButton,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,6 +18,75 @@ const PEN_SCREEN_WIDTH: f64 = 4.0;
 struct GpuState {
     renderer: GpuRenderer,
     _gl_libs: Vec<libloading::Library>,
+}
+
+fn init_gpu_state(area: &GLArea) -> Option<GpuState> {
+    area.make_current();
+    if let Some(err) = area.error() {
+        eprintln!("GLArea error: {err}");
+        return None;
+    }
+
+    let mut gl_libs = Vec::new();
+    let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }.ok();
+    let gl_lib = unsafe { libloading::Library::new("libGL.so.1") }.ok();
+
+    type GetProcAddrFn = unsafe extern "C" fn(*const std::ffi::c_char) -> *const std::ffi::c_void;
+
+    let egl_get_proc: Option<GetProcAddrFn> = egl_lib.as_ref().and_then(|lib| unsafe {
+        lib.get::<GetProcAddrFn>(b"eglGetProcAddress\0")
+            .ok()
+            .map(|s| *s)
+    });
+    let glx_get_proc: Option<GetProcAddrFn> = gl_lib.as_ref().and_then(|lib| unsafe {
+        lib.get::<GetProcAddrFn>(b"glXGetProcAddress\0")
+            .ok()
+            .map(|s| *s)
+    });
+
+    let gl = unsafe {
+        glow::Context::from_loader_function(|name| {
+            let Ok(c_name) = std::ffi::CString::new(name) else {
+                return std::ptr::null();
+            };
+            if let Some(get_proc) = egl_get_proc {
+                let ptr = get_proc(c_name.as_ptr());
+                if !ptr.is_null() {
+                    return ptr;
+                }
+            }
+            if let Some(get_proc) = glx_get_proc {
+                let ptr = get_proc(c_name.as_ptr());
+                if !ptr.is_null() {
+                    return ptr;
+                }
+            }
+            if let Some(lib) = gl_lib.as_ref() {
+                if let Ok(sym) = lib.get::<unsafe extern "C" fn()>(c_name.as_bytes_with_nul()) {
+                    return *sym as *const std::ffi::c_void;
+                }
+            }
+            std::ptr::null()
+        })
+    };
+
+    if let Some(lib) = egl_lib {
+        gl_libs.push(lib);
+    }
+    if let Some(lib) = gl_lib {
+        gl_libs.push(lib);
+    }
+
+    match unsafe { GpuRenderer::new(gl) } {
+        Ok(renderer) => Some(GpuState {
+            renderer,
+            _gl_libs: gl_libs,
+        }),
+        Err(e) => {
+            eprintln!("Failed to init GPU renderer: {e}");
+            None
+        }
+    }
 }
 
 fn is_pointer_fallback(gesture: &GestureDrag) -> bool {
@@ -52,7 +123,12 @@ fn build_ui(app: &Application) {
     let last_cursor = Rc::new(Cell::new((550.0, 375.0)));
     let last_pan_offset = Rc::new(Cell::new((0.0, 0.0)));
     let last_zoom_scale = Rc::new(Cell::new(1.0));
+
     let gpu_state: Rc<RefCell<Option<GpuState>>> = Rc::new(RefCell::new(None));
+    let overview_gpu_state: Rc<RefCell<Option<GpuState>>> = Rc::new(RefCell::new(None));
+
+    let render_config = Rc::new(RefCell::new(RenderConfig::default()));
+    let overview_camera = Rc::new(RefCell::new(Camera::default()));
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -70,99 +146,374 @@ fn build_ui(app: &Application) {
     let reset_view_button = Button::with_label("Reset View");
     header_bar.pack_start(&reset_view_button);
 
+    let debug_toggle = ToggleButton::with_label("Debug");
+    debug_toggle.set_active(false);
+    header_bar.pack_start(&debug_toggle);
+
     let status_label = Label::new(Some(
         "Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0",
     ));
     header_bar.pack_end(&status_label);
+
+    // Main layout container: Horizontal Box containing main GLArea on left, debug_panel on right
+    let main_box = gtk4::Box::new(Orientation::Horizontal, 0);
+    window.set_child(Some(&main_box));
 
     let gl_area = GLArea::new();
     gl_area.set_hexpand(true);
     gl_area.set_vexpand(true);
     gl_area.set_required_version(3, 3);
     gl_area.set_auto_render(true);
-    window.set_child(Some(&gl_area));
+    main_box.append(&gl_area);
 
-    // GLArea realize
+    // Debug Panel (Sidebar)
+    let debug_panel = gtk4::Box::new(Orientation::Vertical, 8);
+    debug_panel.set_width_request(340);
+    debug_panel.set_margin_top(8);
+    debug_panel.set_margin_bottom(8);
+    debug_panel.set_margin_start(8);
+    debug_panel.set_margin_end(8);
+    debug_panel.set_visible(false);
+    main_box.append(&debug_panel);
+
+    // Helper closure to queue render on both areas when debug panel is visible
+    let gl_area_clone_q = gl_area.clone();
+    let overview_gl_area_ref: Rc<RefCell<Option<GLArea>>> = Rc::new(RefCell::new(None));
+    let debug_panel_ref = debug_panel.clone();
+
+    let overview_gl_area_ref_q = Rc::clone(&overview_gl_area_ref);
+    let queue_both = Rc::new(move || {
+        gl_area_clone_q.queue_render();
+        if debug_panel_ref.is_visible() {
+            if let Some(ref o_area) = *overview_gl_area_ref_q.borrow() {
+                o_area.queue_render();
+            }
+        }
+    });
+
+    // Toggle button action
     {
-        let gpu_state = Rc::clone(&gpu_state);
-        gl_area.connect_realize(move |area| {
-            area.make_current();
-            if let Some(err) = area.error() {
-                eprintln!("GLArea error: {err}");
-                return;
+        let debug_panel = debug_panel.clone();
+        let queue_both = Rc::clone(&queue_both);
+        debug_toggle.connect_toggled(move |btn| {
+            let active = btn.is_active();
+            debug_panel.set_visible(active);
+            if active {
+                queue_both();
             }
+        });
+    }
 
-            let mut gl_libs = Vec::new();
-            let egl_lib = unsafe { libloading::Library::new("libEGL.so.1") }.ok();
-            let gl_lib = unsafe { libloading::Library::new("libGL.so.1") }.ok();
+    // ==================== SECTION 1: Overview (Minimap) ====================
+    let overview_label = Label::new(Some("Overview (Fixed / Independent Camera)"));
+    overview_label.set_xalign(0.0);
+    debug_panel.append(&overview_label);
 
-            type GetProcAddrFn =
-                unsafe extern "C" fn(*const std::ffi::c_char) -> *const std::ffi::c_void;
+    let overview_controls_box = gtk4::Box::new(Orientation::Horizontal, 4);
+    debug_panel.append(&overview_controls_box);
 
-            let egl_get_proc: Option<GetProcAddrFn> = egl_lib.as_ref().and_then(|lib| unsafe {
-                lib.get::<GetProcAddrFn>(b"eglGetProcAddress\0")
-                    .ok()
-                    .map(|s| *s)
-            });
-            let glx_get_proc: Option<GetProcAddrFn> = gl_lib.as_ref().and_then(|lib| unsafe {
-                lib.get::<GetProcAddrFn>(b"glXGetProcAddress\0")
-                    .ok()
-                    .map(|s| *s)
-            });
+    let overview_zoom_out_btn = Button::with_label("-");
+    let overview_zoom_reset_btn = Button::with_label("1.0x");
+    let overview_zoom_in_btn = Button::with_label("+");
+    let overview_zoom_label = Label::new(Some("Zoom: 1.00x"));
 
-            let gl = unsafe {
-                glow::Context::from_loader_function(|name| {
-                    let Ok(c_name) = std::ffi::CString::new(name) else {
-                        return std::ptr::null();
-                    };
-                    if let Some(get_proc) = egl_get_proc {
-                        let ptr = get_proc(c_name.as_ptr());
-                        if !ptr.is_null() {
-                            return ptr;
-                        }
-                    }
-                    if let Some(get_proc) = glx_get_proc {
-                        let ptr = get_proc(c_name.as_ptr());
-                        if !ptr.is_null() {
-                            return ptr;
-                        }
-                    }
-                    if let Some(lib) = gl_lib.as_ref() {
-                        if let Ok(sym) =
-                            lib.get::<unsafe extern "C" fn()>(c_name.as_bytes_with_nul())
-                        {
-                            return *sym as *const std::ffi::c_void;
-                        }
-                    }
-                    std::ptr::null()
-                })
-            };
+    overview_controls_box.append(&overview_zoom_out_btn);
+    overview_controls_box.append(&overview_zoom_reset_btn);
+    overview_controls_box.append(&overview_zoom_in_btn);
+    overview_controls_box.append(&overview_zoom_label);
 
-            if let Some(lib) = egl_lib {
-                gl_libs.push(lib);
+    let overview_gl_area = GLArea::new();
+    overview_gl_area.set_width_request(320);
+    overview_gl_area.set_height_request(220);
+    overview_gl_area.set_required_version(3, 3);
+    overview_gl_area.set_auto_render(true);
+
+    let overview_frame = Frame::new(None);
+    overview_frame.set_child(Some(&overview_gl_area));
+    debug_panel.append(&overview_frame);
+
+    *overview_gl_area_ref.borrow_mut() = Some(overview_gl_area.clone());
+
+    // Overview zoom button actions
+    {
+        let overview_camera = Rc::clone(&overview_camera);
+        let overview_gl_area = overview_gl_area.clone();
+        let overview_zoom_label = overview_zoom_label.clone();
+        overview_zoom_out_btn.connect_clicked(move |_| {
+            let mut cam = overview_camera.borrow_mut();
+            cam.zoom = (cam.zoom * 0.75).max(0.001);
+            overview_zoom_label.set_text(&format!("Zoom: {}", format_zoom(cam.zoom)));
+            overview_gl_area.queue_render();
+        });
+    }
+
+    {
+        let overview_camera = Rc::clone(&overview_camera);
+        let overview_gl_area = overview_gl_area.clone();
+        let overview_zoom_label = overview_zoom_label.clone();
+        overview_zoom_reset_btn.connect_clicked(move |_| {
+            let mut cam = overview_camera.borrow_mut();
+            cam.reset();
+            overview_zoom_label.set_text(&format!("Zoom: {}", format_zoom(cam.zoom)));
+            overview_gl_area.queue_render();
+        });
+    }
+
+    {
+        let overview_camera = Rc::clone(&overview_camera);
+        let overview_gl_area = overview_gl_area.clone();
+        let overview_zoom_label = overview_zoom_label.clone();
+        overview_zoom_in_btn.connect_clicked(move |_| {
+            let mut cam = overview_camera.borrow_mut();
+            cam.zoom = (cam.zoom * 1.3333333333).min(1e6);
+            overview_zoom_label.set_text(&format!("Zoom: {}", format_zoom(cam.zoom)));
+            overview_gl_area.queue_render();
+        });
+    }
+
+    // Overview realize / render / unrealize
+    {
+        let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        overview_gl_area.connect_realize(move |area| {
+            if let Some(gpu) = init_gpu_state(area) {
+                overview_gpu_state.borrow_mut().replace(gpu);
             }
-            if let Some(lib) = gl_lib {
-                gl_libs.push(lib);
-            }
+        });
+    }
 
-            match unsafe { GpuRenderer::new(gl) } {
-                Ok(renderer) => {
-                    gpu_state.borrow_mut().replace(GpuState {
-                        renderer,
-                        _gl_libs: gl_libs,
-                    });
+    {
+        let canvas_state = Rc::clone(&canvas_state);
+        let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        let overview_camera = Rc::clone(&overview_camera);
+        let gl_area = gl_area.clone();
+        let render_config = Rc::clone(&render_config);
+
+        overview_gl_area.connect_render(move |area, _context| {
+            let vw = area.width() as f64;
+            let vh = area.height() as f64;
+            let scale = area.scale_factor();
+
+            if vw > 0.0 && vh > 0.0 {
+                let main_vw = gl_area.width() as f64;
+                let main_vh = gl_area.height() as f64;
+                let state = canvas_state.borrow();
+                let main_viewport_world = state.camera.visible_world_bounds(main_vw, main_vh);
+
+                if let Some(gpu) = overview_gpu_state.borrow_mut().as_mut() {
+                    gpu.renderer.render_with_options(
+                        &state,
+                        Some(&overview_camera.borrow()),
+                        Some(main_viewport_world),
+                        &render_config.borrow(),
+                        vw,
+                        vh,
+                        scale,
+                    );
                 }
-                Err(e) => {
-                    eprintln!("Failed to init GPU renderer: {e}");
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    {
+        let overview_gpu_state = Rc::clone(&overview_gpu_state);
+        overview_gl_area.connect_unrealize(move |area| {
+            area.make_current();
+            if area.error().is_none() {
+                if let Some(gpu) = overview_gpu_state.borrow_mut().take() {
+                    unsafe {
+                        gpu.renderer.destroy();
+                    }
                 }
             }
         });
     }
 
-    // GLArea render
+    // ==================== SECTION 2: Live Metrics ====================
+    let metrics_title = Label::new(Some("Live Metrics"));
+    metrics_title.set_xalign(0.0);
+    debug_panel.append(&metrics_title);
+
+    let stats_label = Label::new(Some(
+        "Camera: zoom=1.00x, center=(0.0, 0.0)\nStrokes: total=0, full=0, hint=0, culled=0\nGPU: capsules=0, mega_tris=0",
+    ));
+    stats_label.set_xalign(0.0);
+    stats_label.set_selectable(true);
+
+    let stats_frame = Frame::new(None);
+    stats_frame.set_child(Some(&stats_label));
+    debug_panel.append(&stats_frame);
+
+    // ==================== SECTION 3: Live Parameter Control ====================
+    let params_title = Label::new(Some("Live Parameters (RenderConfig)"));
+    params_title.set_xalign(0.0);
+    debug_panel.append(&params_title);
+
+    let create_spin_row = |label_text: &str,
+                           min: f64,
+                           max: f64,
+                           step: f64,
+                           digits: u32,
+                           default_val: f64|
+     -> (gtk4::Box, SpinButton) {
+        let row = gtk4::Box::new(Orientation::Horizontal, 8);
+        let label = Label::new(Some(label_text));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        row.append(&label);
+
+        let spin = SpinButton::with_range(min, max, step);
+        spin.set_digits(digits);
+        spin.set_value(default_val);
+        spin.set_width_request(100);
+        row.append(&spin);
+
+        (row, spin)
+    };
+
+    let (cull_row, cull_spin) = create_spin_row(
+        "Cull (px)",
+        0.0,
+        50.0,
+        0.1,
+        2,
+        render_config.borrow().cull_px,
+    );
+    let (dot_row, dot_spin) = create_spin_row(
+        "DotHint (px)",
+        0.0,
+        100.0,
+        0.5,
+        2,
+        render_config.borrow().dot_hint_px,
+    );
+    let (seg_row, seg_spin) = create_spin_row(
+        "Min segment (px)",
+        0.0,
+        20.0,
+        0.25,
+        2,
+        render_config.borrow().min_segment_px,
+    );
+    let (mega_row, mega_spin) = create_spin_row(
+        "Mega-Poly radius (px)",
+        100.0,
+        500_000.0,
+        1000.0,
+        0,
+        render_config.borrow().mega_poly_radius_px,
+    );
+
+    debug_panel.append(&cull_row);
+    debug_panel.append(&dot_row);
+    debug_panel.append(&seg_row);
+    debug_panel.append(&mega_row);
+
+    let show_grid_check = CheckButton::with_label("Show Grid");
+    show_grid_check.set_active(render_config.borrow().show_grid);
+    debug_panel.append(&show_grid_check);
+
+    let color_lod_check = CheckButton::with_label("Color by LOD (Orange=MegaPoly)");
+    color_lod_check.set_active(render_config.borrow().color_by_lod);
+    debug_panel.append(&color_lod_check);
+
+    let reset_defaults_btn = Button::with_label("Reset Defaults");
+    debug_panel.append(&reset_defaults_btn);
+
+    // Connect spin & check callbacks to update RenderConfig and queue render
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        cull_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().cull_px = spin.value();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        dot_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().dot_hint_px = spin.value();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        seg_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().min_segment_px = spin.value();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        mega_spin.connect_value_changed(move |spin| {
+            rc.borrow_mut().mega_poly_radius_px = spin.value();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        show_grid_check.connect_toggled(move |chk| {
+            rc.borrow_mut().show_grid = chk.is_active();
+            qb();
+        });
+    }
+    {
+        let rc = Rc::clone(&render_config);
+        let qb = Rc::clone(&queue_both);
+        color_lod_check.connect_toggled(move |chk| {
+            rc.borrow_mut().color_by_lod = chk.is_active();
+            qb();
+        });
+    }
+
+    // Reset Defaults button callback
+    {
+        let render_config = Rc::clone(&render_config);
+        let cull_spin = cull_spin.clone();
+        let dot_spin = dot_spin.clone();
+        let seg_spin = seg_spin.clone();
+        let mega_spin = mega_spin.clone();
+        let show_grid_check = show_grid_check.clone();
+        let color_lod_check = color_lod_check.clone();
+        let queue_both = Rc::clone(&queue_both);
+
+        reset_defaults_btn.connect_clicked(move |_| {
+            let def = RenderConfig::default();
+            {
+                let mut cfg = render_config.borrow_mut();
+                *cfg = def;
+            }
+            cull_spin.set_value(def.cull_px);
+            dot_spin.set_value(def.dot_hint_px);
+            seg_spin.set_value(def.min_segment_px);
+            mega_spin.set_value(def.mega_poly_radius_px);
+            show_grid_check.set_active(def.show_grid);
+            color_lod_check.set_active(def.color_by_lod);
+            queue_both();
+        });
+    }
+
+    // ==================== GLArea Realize / Render / Unrealize (Main) ====================
+    {
+        let gpu_state = Rc::clone(&gpu_state);
+        gl_area.connect_realize(move |area| {
+            if let Some(gpu) = init_gpu_state(area) {
+                gpu_state.borrow_mut().replace(gpu);
+            }
+        });
+    }
+
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gpu_state = Rc::clone(&gpu_state);
+        let render_config = Rc::clone(&render_config);
+        let stats_label = stats_label.clone();
+        let debug_panel = debug_panel.clone();
+
         gl_area.connect_render(move |area, _context| {
             let vw = area.width() as f64;
             let vh = area.height() as f64;
@@ -170,14 +521,39 @@ fn build_ui(app: &Application) {
 
             if vw > 0.0 && vh > 0.0 {
                 if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
-                    gpu.renderer.render(&canvas_state.borrow(), vw, vh, scale);
+                    let stats = gpu.renderer.render_with_options(
+                        &canvas_state.borrow(),
+                        None,
+                        None,
+                        &render_config.borrow(),
+                        vw,
+                        vh,
+                        scale,
+                    );
+
+                    if debug_panel.is_visible() {
+                        let state = canvas_state.borrow();
+                        let cam = &state.camera;
+                        let stats_text = format!(
+                            "Camera: zoom={}, center=({:.1}, {:.1})\nStrokes: total={}, full={}, hint={}, culled={}\nGPU: capsules={}, mega_tris={}",
+                            format_zoom(cam.zoom),
+                            cam.center.x,
+                            cam.center.y,
+                            stats.strokes_total,
+                            stats.strokes_full,
+                            stats.strokes_dot_hint,
+                            stats.strokes_culled,
+                            stats.capsule_instances,
+                            stats.poly_triangles,
+                        );
+                        stats_label.set_text(&stats_text);
+                    }
                 }
             }
             glib::Propagation::Stop
         });
     }
 
-    // GLArea unrealize
     {
         let gpu_state = Rc::clone(&gpu_state);
         gl_area.connect_unrealize(move |area| {
@@ -195,11 +571,11 @@ fn build_ui(app: &Application) {
     // Clear button callback
     {
         let canvas_state = Rc::clone(&canvas_state);
-        let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         clear_button.connect_clicked(move |_| {
             canvas_state.borrow_mut().clear();
-            gl_area.queue_render();
+            queue_both();
             status_label.set_text("Source: None | Pressure: 0.00 | Zoom: 1.00x | Strokes: 0");
         });
     }
@@ -207,7 +583,7 @@ fn build_ui(app: &Application) {
     // Reset View button callback
     {
         let canvas_state = Rc::clone(&canvas_state);
-        let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         reset_view_button.connect_clicked(move |_| {
             let mut state = canvas_state.borrow_mut();
@@ -215,7 +591,7 @@ fn build_ui(app: &Application) {
             let zoom = state.camera.zoom;
             let strokes_count = state.strokes.len();
             drop(state);
-            gl_area.queue_render();
+            queue_both();
             status_label.set_text(&format!(
                 "Source: None | Pressure: 0.00 | Zoom: {} | Strokes: {}",
                 format_zoom(zoom),
@@ -236,6 +612,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
         stylus.connect_down(move |gesture, x, y| {
@@ -262,13 +639,14 @@ fn build_ui(app: &Application) {
                 stroke_count
             ));
 
-            gl_area.queue_render();
+            queue_both();
         });
     }
 
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
         stylus.connect_motion(move |gesture, x, y| {
@@ -291,13 +669,14 @@ fn build_ui(app: &Application) {
                 stroke_count
             ));
 
-            gl_area.queue_render();
+            queue_both();
         });
     }
 
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
         stylus.connect_up(move |gesture, x, y| {
@@ -323,7 +702,7 @@ fn build_ui(app: &Application) {
                 stroke_count
             ));
 
-            gl_area.queue_render();
+            queue_both();
         });
     }
 
@@ -336,6 +715,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let space_held = Rc::clone(&space_held);
         let last_pan_offset = Rc::clone(&last_pan_offset);
@@ -369,7 +749,7 @@ fn build_ui(app: &Application) {
                     format_zoom(zoom),
                     stroke_count
                 ));
-                gl_area.queue_render();
+                queue_both();
             }
         });
     }
@@ -377,6 +757,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let space_held = Rc::clone(&space_held);
         let last_pan_offset = Rc::clone(&last_pan_offset);
 
@@ -395,7 +776,7 @@ fn build_ui(app: &Application) {
                 last_pan_offset.set((offset_x, offset_y));
 
                 canvas_state.borrow_mut().camera.pan_screen_delta(dx, dy);
-                gl_area.queue_render();
+                queue_both();
             } else if let Some((start_x, start_y)) = gesture.start_point() {
                 let x = start_x + offset_x;
                 let y = start_y + offset_y;
@@ -407,7 +788,7 @@ fn build_ui(app: &Application) {
                 drop(state);
 
                 canvas_state.borrow_mut().append_point(world_pt, 0.5);
-                gl_area.queue_render();
+                queue_both();
             }
         });
     }
@@ -415,6 +796,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let space_held = Rc::clone(&space_held);
 
@@ -451,7 +833,7 @@ fn build_ui(app: &Application) {
                         stroke_count
                     ));
 
-                    gl_area.queue_render();
+                    queue_both();
                 }
             }
         });
@@ -464,6 +846,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let last_cursor = Rc::clone(&last_cursor);
 
@@ -479,7 +862,7 @@ fn build_ui(app: &Application) {
             let stroke_count = state.strokes.len();
             drop(state);
 
-            gl_area.queue_render();
+            queue_both();
             status_label.set_text(&format!(
                 "Source: Mouse/Scroll | Pressure: 0.00 | Zoom: {} | Strokes: {}",
                 format_zoom(zoom),
@@ -503,6 +886,7 @@ fn build_ui(app: &Application) {
     {
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
         let last_zoom_scale = Rc::clone(&last_zoom_scale);
 
@@ -526,7 +910,7 @@ fn build_ui(app: &Application) {
                 let stroke_count = state.strokes.len();
                 drop(state);
 
-                gl_area.queue_render();
+                queue_both();
                 status_label.set_text(&format!(
                     "Source: Touch/Pinch | Pressure: 0.00 | Zoom: {} | Strokes: {}",
                     format_zoom(zoom),
@@ -581,6 +965,7 @@ fn build_ui(app: &Application) {
         let space_held = Rc::clone(&space_held);
         let canvas_state = Rc::clone(&canvas_state);
         let gl_area = gl_area.clone();
+        let queue_both = Rc::clone(&queue_both);
         let status_label = status_label.clone();
 
         key_controller.connect_key_released(move |_controller, keyval, _keycode, _state| {
@@ -612,7 +997,7 @@ fn build_ui(app: &Application) {
                     let zoom = state.camera.zoom;
                     let stroke_count = state.strokes.len();
                     drop(state);
-                    gl_area.queue_render();
+                    queue_both();
                     status_label.set_text(&format!(
                         "Source: Keyboard | Pressure: 0.00 | Zoom: {} | Strokes: {}",
                         format_zoom(zoom),
