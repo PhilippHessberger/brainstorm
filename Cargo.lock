@@ -39,6 +39,8 @@ version = "0.1.0"
 dependencies = [
  "rstar",
  "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

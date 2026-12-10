@@ -222,6 +222,8 @@ pub enum NetMessage {
     },
     SessionResponse {
         accepted: bool,
+        #[serde(default)]
+        from_peer_id: u32,
         from_name: String,
         kind: SessionRequestKind,
     },
@@ -234,6 +236,8 @@ pub enum NetMessage {
     MediaRemoved(u64),
     BoardCleared,
     CursorMove {
+        #[serde(default)]
+        peer_id: u32,
         x: f64,
         y: f64,
         color: [f32; 3],
@@ -290,6 +294,7 @@ pub struct DiscoveredPeer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetEvent {
     IncomingRequest {
+        from_peer_id: u32,
         from_name: String,
         kind: SessionRequestKind,
     },
@@ -297,13 +302,20 @@ pub enum NetEvent {
         by_name: String,
     },
     SessionStarted {
+        peer_id: u32,
         peer_name: String,
         send_snapshot: bool,
         clear_local: bool,
     },
-    MessageReceived(NetMessage),
+    MessageReceived {
+        from_peer_id: u32,
+        message: NetMessage,
+    },
     PeerDisconnected {
+        peer_id: u32,
+        peer_name: String,
         reason: String,
+        remaining_peers: usize,
     },
     Error(String),
 }
@@ -319,12 +331,14 @@ struct DiscoveryBeacon {
 
 struct PendingIncoming {
     stream: TcpStream,
+    from_peer_id: u32,
     from_name: String,
     kind: SessionRequestKind,
 }
 
-struct ActiveSession {
-    id: u64,
+struct ActivePeer {
+    session_id: u64,
+    peer_id: u32,
     peer_name: String,
     tx: mpsc::Sender<NetMessage>,
     local_disconnect: Arc<AtomicBool>,
@@ -336,10 +350,11 @@ struct SharedState {
     tcp_port: u16,
     display_name: Mutex<String>,
     in_session: AtomicBool,
+    is_host: Arc<AtomicBool>,
     shutdown: AtomicBool,
-    peers: Mutex<HashMap<u32, (DiscoveredPeer, Instant)>>,
+    discovered_peers: Mutex<HashMap<u32, (DiscoveredPeer, Instant)>>,
     pending_incoming: Mutex<Option<PendingIncoming>>,
-    active_session: Mutex<Option<ActiveSession>>,
+    peers: Arc<Mutex<HashMap<u32, ActivePeer>>>,
     event_tx: Mutex<mpsc::Sender<NetEvent>>,
 }
 
@@ -377,10 +392,11 @@ impl NetManager {
             tcp_port,
             display_name: Mutex::new(display_name),
             in_session: AtomicBool::new(false),
+            is_host: Arc::new(AtomicBool::new(false)),
             shutdown: AtomicBool::new(false),
-            peers: Mutex::new(HashMap::new()),
+            discovered_peers: Mutex::new(HashMap::new()),
             pending_incoming: Mutex::new(None),
-            active_session: Mutex::new(None),
+            peers: Arc::new(Mutex::new(HashMap::new())),
             event_tx: Mutex::new(event_tx),
         });
 
@@ -434,17 +450,39 @@ impl NetManager {
     }
 
     pub fn is_connected(&self) -> bool {
-        lock_unpoison(&self.state.active_session).is_some()
+        !lock_unpoison(&self.state.peers).is_empty()
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.state.is_host.load(Ordering::Relaxed)
+    }
+
+    pub fn connected_peer_count(&self) -> usize {
+        lock_unpoison(&self.state.peers).len()
+    }
+
+    pub fn connected_peer_names(&self) -> Vec<(u32, String)> {
+        let guard = lock_unpoison(&self.state.peers);
+        let mut names: Vec<(u32, String)> = guard
+            .values()
+            .map(|p| (p.peer_id, p.peer_name.clone()))
+            .collect();
+        names.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        names
     }
 
     pub fn connected_peer_name(&self) -> Option<String> {
-        lock_unpoison(&self.state.active_session)
-            .as_ref()
-            .map(|s| s.peer_name.clone())
+        let names = self.connected_peer_names();
+        if names.is_empty() {
+            None
+        } else {
+            let joined: Vec<&str> = names.iter().map(|(_, name)| name.as_str()).collect();
+            Some(joined.join(", "))
+        }
     }
 
     pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
-        let mut guard = lock_unpoison(&self.state.peers);
+        let mut guard = lock_unpoison(&self.state.discovered_peers);
         guard.retain(|_, (_, last_seen)| last_seen.elapsed() <= PEER_TTL);
         let mut peers: Vec<DiscoveredPeer> = guard.values().map(|(p, _)| p.clone()).collect();
         peers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.peer_id.cmp(&b.peer_id)));
@@ -454,7 +492,7 @@ impl NetManager {
     pub fn send_request(&self, target: SocketAddr, kind: SessionRequestKind) {
         let state = Arc::clone(&self.state);
         thread::spawn(move || {
-            if lock_unpoison(&state.active_session).is_some() {
+            if !can_send_request(&state, kind) {
                 emit_event(
                     &state,
                     NetEvent::Error("Bereits in einer aktiven Sitzung".to_string()),
@@ -492,6 +530,7 @@ impl NetManager {
             match read_frame(&mut stream) {
                 Ok(NetMessage::SessionResponse {
                     accepted,
+                    from_peer_id,
                     from_name,
                     kind: resp_kind,
                 }) => {
@@ -501,19 +540,37 @@ impl NetManager {
                         return;
                     }
 
-                    if start_active_session(&state, stream, from_name.clone(), None).is_err() {
+                    let (send_snapshot, clear_local, becomes_host) = match resp_kind {
+                        SessionRequestKind::ShareMine => (true, false, true),
+                        SessionRequestKind::NewShared => (false, true, false),
+                        SessionRequestKind::JoinTheirs => (false, true, false),
+                    };
+
+                    let peer_id = if from_peer_id == 0 {
+                        generate_peer_id()
+                    } else {
+                        from_peer_id
+                    };
+
+                    if start_active_peer(
+                        &state,
+                        stream,
+                        peer_id,
+                        from_name.clone(),
+                        None,
+                        becomes_host,
+                        resp_kind,
+                        true,
+                    )
+                    .is_err()
+                    {
                         return;
                     }
-
-                    let (send_snapshot, clear_local) = match resp_kind {
-                        SessionRequestKind::ShareMine => (true, false),
-                        SessionRequestKind::NewShared => (false, true),
-                        SessionRequestKind::JoinTheirs => (false, true),
-                    };
 
                     emit_event(
                         &state,
                         NetEvent::SessionStarted {
+                            peer_id,
                             peer_name: from_name,
                             send_snapshot,
                             clear_local,
@@ -540,6 +597,7 @@ impl NetManager {
         let pending = lock_unpoison(&self.state.pending_incoming).take();
         let Some(PendingIncoming {
             mut stream,
+            from_peer_id,
             from_name,
             kind,
         }) = pending
@@ -553,6 +611,7 @@ impl NetManager {
                 &mut stream,
                 &NetMessage::SessionResponse {
                     accepted: false,
+                    from_peer_id: self.state.peer_id,
                     from_name: local_name,
                     kind,
                 },
@@ -560,11 +619,12 @@ impl NetManager {
             return;
         }
 
-        if self.is_connected() {
+        if !can_accept_incoming(&self.state, kind) {
             let _ = write_frame(
                 &mut stream,
                 &NetMessage::SessionResponse {
                     accepted: false,
+                    from_peer_id: self.state.peer_id,
                     from_name: local_name,
                     kind,
                 },
@@ -576,6 +636,7 @@ impl NetManager {
             &mut stream,
             &NetMessage::SessionResponse {
                 accepted: true,
+                from_peer_id: self.state.peer_id,
                 from_name: local_name,
                 kind,
             },
@@ -588,8 +649,22 @@ impl NetManager {
         }
 
         let has_snapshot = snapshot_if_sending.is_some();
-        if start_active_session(&self.state, stream, from_name.clone(), snapshot_if_sending)
-            .is_err()
+        let becomes_host = matches!(
+            kind,
+            SessionRequestKind::JoinTheirs | SessionRequestKind::NewShared
+        );
+
+        if start_active_peer(
+            &self.state,
+            stream,
+            from_peer_id,
+            from_name.clone(),
+            snapshot_if_sending,
+            becomes_host,
+            kind,
+            false,
+        )
+        .is_err()
         {
             return;
         }
@@ -603,6 +678,7 @@ impl NetManager {
         emit_event(
             &self.state,
             NetEvent::SessionStarted {
+                peer_id: from_peer_id,
                 peer_name: from_name,
                 send_snapshot,
                 clear_local,
@@ -610,20 +686,41 @@ impl NetManager {
         );
     }
 
-    pub fn send_message(&self, msg: NetMessage) {
-        let guard = lock_unpoison(&self.state.active_session);
-        if let Some(session) = guard.as_ref() {
-            let _ = session.tx.send(msg);
+    pub fn send_message(&self, mut msg: NetMessage) {
+        if let NetMessage::CursorMove { peer_id, .. } = &mut msg {
+            if *peer_id == 0 {
+                *peer_id = self.state.peer_id;
+            }
+        }
+        let guard = lock_unpoison(&self.state.peers);
+        for peer in guard.values() {
+            let _ = peer.tx.send(msg.clone());
+        }
+    }
+
+    pub fn send_message_to(&self, peer_id: u32, mut msg: NetMessage) {
+        if let NetMessage::CursorMove { peer_id: pid, .. } = &mut msg {
+            if *pid == 0 {
+                *pid = self.state.peer_id;
+            }
+        }
+        let guard = lock_unpoison(&self.state.peers);
+        if let Some(peer) = guard.get(&peer_id) {
+            let _ = peer.tx.send(msg);
         }
     }
 
     pub fn disconnect(&self) {
-        let session = lock_unpoison(&self.state.active_session).take();
+        let drained: Vec<ActivePeer> = {
+            let mut guard = lock_unpoison(&self.state.peers);
+            guard.drain().map(|(_, peer)| peer).collect()
+        };
         self.state.in_session.store(false, Ordering::Relaxed);
-        if let Some(session) = session {
-            session.local_disconnect.store(true, Ordering::Relaxed);
-            if session.tx.send(NetMessage::Disconnect).is_err() {
-                let _ = session.shutdown_stream.shutdown(Shutdown::Both);
+        self.state.is_host.store(false, Ordering::Relaxed);
+        for peer in drained {
+            peer.local_disconnect.store(true, Ordering::Relaxed);
+            if peer.tx.send(NetMessage::Disconnect).is_err() {
+                let _ = peer.shutdown_stream.shutdown(Shutdown::Both);
             }
         }
     }
@@ -703,6 +800,34 @@ fn accept_loop(listener: TcpListener, state: Arc<SharedState>) {
     }
 }
 
+fn can_accept_incoming_locked(
+    state: &SharedState,
+    peers: &HashMap<u32, ActivePeer>,
+    kind: SessionRequestKind,
+) -> bool {
+    peers.is_empty()
+        || (state.is_host.load(Ordering::Relaxed) && matches!(kind, SessionRequestKind::JoinTheirs))
+}
+
+fn can_accept_incoming(state: &SharedState, kind: SessionRequestKind) -> bool {
+    let guard = lock_unpoison(&state.peers);
+    can_accept_incoming_locked(state, &guard, kind)
+}
+
+fn can_send_request_locked(
+    state: &SharedState,
+    peers: &HashMap<u32, ActivePeer>,
+    kind: SessionRequestKind,
+) -> bool {
+    peers.is_empty()
+        || (state.is_host.load(Ordering::Relaxed) && matches!(kind, SessionRequestKind::ShareMine))
+}
+
+fn can_send_request(state: &SharedState, kind: SessionRequestKind) -> bool {
+    let guard = lock_unpoison(&state.peers);
+    can_send_request_locked(state, &guard, kind)
+}
+
 fn handle_incoming_tcp(mut stream: TcpStream, state: Arc<SharedState>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -714,7 +839,7 @@ fn handle_incoming_tcp(mut stream: TcpStream, state: Arc<SharedState>) {
     let _ = stream.set_read_timeout(None);
 
     let NetMessage::SessionRequest {
-        from_peer_id: _,
+        from_peer_id,
         from_name,
         kind,
     } = msg
@@ -722,14 +847,21 @@ fn handle_incoming_tcp(mut stream: TcpStream, state: Arc<SharedState>) {
         return;
     };
 
-    let already_busy = lock_unpoison(&state.active_session).is_some()
-        || lock_unpoison(&state.pending_incoming).is_some();
+    let peer_id = if from_peer_id == 0 {
+        generate_peer_id()
+    } else {
+        from_peer_id
+    };
+
+    let already_busy =
+        !can_accept_incoming(&state, kind) || lock_unpoison(&state.pending_incoming).is_some();
     if already_busy {
         let local_name = lock_unpoison(&state.display_name).clone();
         let _ = write_frame(
             &mut stream,
             &NetMessage::SessionResponse {
                 accepted: false,
+                from_peer_id: state.peer_id,
                 from_name: local_name,
                 kind,
             },
@@ -739,13 +871,14 @@ fn handle_incoming_tcp(mut stream: TcpStream, state: Arc<SharedState>) {
 
     {
         let mut guard = lock_unpoison(&state.pending_incoming);
-        if guard.is_some() {
+        if guard.is_some() || !can_accept_incoming(&state, kind) {
             let local_name = lock_unpoison(&state.display_name).clone();
             drop(guard);
             let _ = write_frame(
                 &mut stream,
                 &NetMessage::SessionResponse {
                     accepted: false,
+                    from_peer_id: state.peer_id,
                     from_name: local_name,
                     kind,
                 },
@@ -754,19 +887,32 @@ fn handle_incoming_tcp(mut stream: TcpStream, state: Arc<SharedState>) {
         }
         *guard = Some(PendingIncoming {
             stream,
+            from_peer_id: peer_id,
             from_name: from_name.clone(),
             kind,
         });
     }
 
-    emit_event(&state, NetEvent::IncomingRequest { from_name, kind });
+    emit_event(
+        &state,
+        NetEvent::IncomingRequest {
+            from_peer_id: peer_id,
+            from_name,
+            kind,
+        },
+    );
 }
 
-fn start_active_session(
+#[allow(clippy::too_many_arguments)]
+fn start_active_peer(
     state: &Arc<SharedState>,
     stream: TcpStream,
+    peer_id: u32,
     peer_name: String,
     initial_snapshot: Option<BoardSnapshot>,
+    becomes_host: bool,
+    kind: SessionRequestKind,
+    is_outgoing: bool,
 ) -> Result<(), ()> {
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -797,27 +943,58 @@ fn start_active_session(
     let session_id = SESSION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let local_disconnect = Arc::new(AtomicBool::new(false));
 
+    let replaced_peer: Option<ActivePeer>;
     {
-        let mut guard = lock_unpoison(&state.active_session);
-        if guard.is_some() {
+        let mut guard = lock_unpoison(&state.peers);
+        let allowed = if is_outgoing {
+            can_send_request_locked(state, &guard, kind)
+        } else {
+            can_accept_incoming_locked(state, &guard, kind)
+        };
+        if !allowed {
             let _ = tx.send(NetMessage::Disconnect);
             let _ = shutdown_stream.shutdown(Shutdown::Both);
             return Err(());
         }
-        *guard = Some(ActiveSession {
-            id: session_id,
-            peer_name,
-            tx,
-            local_disconnect: Arc::clone(&local_disconnect),
-            shutdown_stream,
-        });
+
+        if guard.is_empty() {
+            state.is_host.store(becomes_host, Ordering::Relaxed);
+        }
+
+        replaced_peer = guard.insert(
+            peer_id,
+            ActivePeer {
+                session_id,
+                peer_id,
+                peer_name,
+                tx,
+                local_disconnect: Arc::clone(&local_disconnect),
+                shutdown_stream,
+            },
+        );
     }
+
+    if let Some(old_peer) = replaced_peer {
+        old_peer.local_disconnect.store(true, Ordering::Relaxed);
+        if old_peer.tx.send(NetMessage::Disconnect).is_err() {
+            let _ = old_peer.shutdown_stream.shutdown(Shutdown::Both);
+        }
+    }
+
     state.in_session.store(true, Ordering::Relaxed);
 
     thread::spawn(move || writer_loop(stream, rx));
 
     let state_reader = Arc::clone(state);
-    thread::spawn(move || reader_loop(reader_stream, state_reader, session_id, local_disconnect));
+    thread::spawn(move || {
+        reader_loop(
+            reader_stream,
+            state_reader,
+            peer_id,
+            session_id,
+            local_disconnect,
+        )
+    });
 
     Ok(())
 }
@@ -837,36 +1014,91 @@ fn writer_loop(mut stream: TcpStream, rx: mpsc::Receiver<NetMessage>) {
 fn reader_loop(
     mut stream: TcpStream,
     state: Arc<SharedState>,
+    peer_id: u32,
     session_id: u64,
     local_disconnect: Arc<AtomicBool>,
 ) {
-    let disconnect_reason: Option<String> = loop {
+    let disconnect_reason: String = loop {
         match read_frame(&mut stream) {
             Ok(NetMessage::Disconnect) => {
-                break Some("Partner hat die Verbindung getrennt".to_string());
+                break "Partner hat die Verbindung getrennt".to_string();
             }
-            Ok(msg) => {
-                emit_event(&state, NetEvent::MessageReceived(msg));
+            Ok(mut msg) => {
+                if let NetMessage::CursorMove {
+                    peer_id: cursor_peer_id,
+                    ..
+                } = &mut msg
+                {
+                    *cursor_peer_id = peer_id;
+                }
+
+                let should_relay = state.is_host.load(Ordering::Relaxed)
+                    && matches!(
+                        msg,
+                        NetMessage::StrokeAdded(_)
+                            | NetMessage::StrokesRemoved(_)
+                            | NetMessage::MediaAssetAdded(_)
+                            | NetMessage::MediaItemsAdded(_)
+                            | NetMessage::MediaTransformed(_)
+                            | NetMessage::MediaRemoved(_)
+                            | NetMessage::BoardCleared
+                            | NetMessage::CursorMove { .. }
+                    );
+
+                emit_event(
+                    &state,
+                    NetEvent::MessageReceived {
+                        from_peer_id: peer_id,
+                        message: msg.clone(),
+                    },
+                );
+
+                if should_relay {
+                    let guard = lock_unpoison(&state.peers);
+                    for (&other_id, peer) in guard.iter() {
+                        if other_id != peer_id {
+                            let _ = peer.tx.send(msg.clone());
+                        }
+                    }
+                }
             }
             Err(e) => {
-                break Some(e);
+                break e;
             }
         }
     };
 
-    {
-        let mut guard = lock_unpoison(&state.active_session);
-        if guard.as_ref().is_some_and(|s| s.id == session_id) {
-            *guard = None;
-            state.in_session.store(false, Ordering::Relaxed);
+    let removed_peer: Option<(String, usize)> = {
+        let mut guard = lock_unpoison(&state.peers);
+        let is_current = guard
+            .get(&peer_id)
+            .is_some_and(|p| p.session_id == session_id);
+        if is_current {
+            let removed = guard.remove(&peer_id);
+            let remaining = guard.len();
+            if guard.is_empty() {
+                state.in_session.store(false, Ordering::Relaxed);
+                state.is_host.store(false, Ordering::Relaxed);
+            }
+            removed.map(|p| (p.peer_name, remaining))
+        } else {
+            None
         }
-    }
+    };
 
     let _ = stream.shutdown(Shutdown::Both);
 
     if !local_disconnect.load(Ordering::Relaxed) && !state.shutdown.load(Ordering::Relaxed) {
-        if let Some(reason) = disconnect_reason {
-            emit_event(&state, NetEvent::PeerDisconnected { reason });
+        if let Some((peer_name, remaining_peers)) = removed_peer {
+            emit_event(
+                &state,
+                NetEvent::PeerDisconnected {
+                    peer_id,
+                    peer_name,
+                    reason: disconnect_reason,
+                    remaining_peers,
+                },
+            );
         }
     }
 }
@@ -911,7 +1143,7 @@ fn discovery_loop(state: Arc<SharedState>) {
                 let _ = socket.send_to(&bytes, multicast_target);
             }
 
-            let mut guard = lock_unpoison(&state.peers);
+            let mut guard = lock_unpoison(&state.discovered_peers);
             guard.retain(|_, (_, seen)| seen.elapsed() <= PEER_TTL);
         }
 
@@ -931,7 +1163,7 @@ fn discovery_loop(state: Arc<SharedState>) {
                                 tcp_addr: SocketAddr::new(src_addr.ip(), beacon.tcp_port),
                                 in_session: beacon.in_session,
                             };
-                            let mut guard = lock_unpoison(&state.peers);
+                            let mut guard = lock_unpoison(&state.discovered_peers);
                             guard.insert(beacon.peer_id, (peer, Instant::now()));
                         }
                     }
@@ -1046,6 +1278,7 @@ mod tests {
         assert_eq!(
             req_ev,
             NetEvent::IncomingRequest {
+                from_peer_id: alice.local_peer_id(),
                 from_name: "Alice".to_string(),
                 kind: SessionRequestKind::JoinTheirs,
             }
@@ -1059,6 +1292,7 @@ mod tests {
         assert_eq!(
             bob_started,
             NetEvent::SessionStarted {
+                peer_id: alice.local_peer_id(),
                 peer_name: "Alice".to_string(),
                 send_snapshot: false,
                 clear_local: false,
@@ -1071,6 +1305,7 @@ mod tests {
         assert_eq!(
             alice_started,
             NetEvent::SessionStarted {
+                peer_id: bob.local_peer_id(),
                 peer_name: "Bob".to_string(),
                 send_snapshot: false,
                 clear_local: true,
@@ -1079,16 +1314,29 @@ mod tests {
 
         assert!(alice.is_connected());
         assert!(bob.is_connected());
+        assert!(bob.is_host());
+        assert!(!alice.is_host());
         assert_eq!(alice.connected_peer_name().as_deref(), Some("Bob"));
         assert_eq!(bob.connected_peer_name().as_deref(), Some("Alice"));
 
         // Alice receives Bob's initial BoardSnapshot
         let snap_ev = poll_until(&alice, &mut alice_q, |ev| {
-            matches!(ev, NetEvent::MessageReceived(NetMessage::BoardSnapshot(_)))
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::BoardSnapshot(_),
+                    ..
+                }
+            )
         });
-        let NetEvent::MessageReceived(NetMessage::BoardSnapshot(snap)) = snap_ev else {
+        let NetEvent::MessageReceived {
+            from_peer_id,
+            message: NetMessage::BoardSnapshot(snap),
+        } = snap_ev
+        else {
             unreachable!();
         };
+        assert_eq!(from_peer_id, bob.local_peer_id());
         let mut alice_canvas = snap.into_canvas(Camera::default());
         alice_canvas.set_peer_id_prefix(alice.local_peer_id());
         assert_eq!(alice_canvas.stroke_count(), 1);
@@ -1100,11 +1348,22 @@ mod tests {
         alice.send_message(NetMessage::StrokeAdded(NetStroke::from(&live_stroke)));
 
         let stroke_ev = poll_until(&bob, &mut bob_q, |ev| {
-            matches!(ev, NetEvent::MessageReceived(NetMessage::StrokeAdded(_)))
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::StrokeAdded(_),
+                    ..
+                }
+            )
         });
-        let NetEvent::MessageReceived(NetMessage::StrokeAdded(net_stroke)) = stroke_ev else {
+        let NetEvent::MessageReceived {
+            from_peer_id,
+            message: NetMessage::StrokeAdded(net_stroke),
+        } = stroke_ev
+        else {
             unreachable!();
         };
+        assert_eq!(from_peer_id, alice.local_peer_id());
         bob_canvas.apply_remote_stroke(net_stroke.into_core());
         assert_eq!(bob_canvas.stroke_count(), 2);
         assert!(bob_canvas.stroke_by_id(live_stroke.id).is_some());
@@ -1116,7 +1375,239 @@ mod tests {
         let disc_ev = poll_until(&bob, &mut bob_q, |ev| {
             matches!(ev, NetEvent::PeerDisconnected { .. })
         });
-        assert!(matches!(disc_ev, NetEvent::PeerDisconnected { .. }));
+        assert!(matches!(
+            disc_ev,
+            NetEvent::PeerDisconnected {
+                peer_id,
+                remaining_peers: 0,
+                ..
+            } if peer_id == alice.local_peer_id()
+        ));
         assert!(!bob.is_connected());
+    }
+
+    #[test]
+    fn test_three_peer_host_relay_and_disconnect() {
+        let alice = NetManager::new_with_discovery("Alice".to_string(), false);
+        let bob = NetManager::new_with_discovery("Bob".to_string(), false);
+        let carol = NetManager::new_with_discovery("Carol".to_string(), false);
+
+        let mut alice_q = VecDeque::new();
+        let mut bob_q = VecDeque::new();
+        let mut carol_q = VecDeque::new();
+
+        let mut alice_canvas = CanvasState::new();
+        alice_canvas.set_peer_id_prefix(alice.local_peer_id());
+        alice_canvas.begin_stroke_colored(3.0, StrokeColor::BLACK, WorldPoint::new(0.0, 0.0), 0.5);
+        alice_canvas.append_point(WorldPoint::new(20.0, 20.0), 0.8);
+        alice_canvas.end_stroke();
+
+        let alice_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, alice.local_tcp_port()));
+
+        // Bob joins Alice (Host)
+        bob.send_request(alice_addr, SessionRequestKind::JoinTheirs);
+        let req_bob = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(ev, NetEvent::IncomingRequest { .. })
+        });
+        assert_eq!(
+            req_bob,
+            NetEvent::IncomingRequest {
+                from_peer_id: bob.local_peer_id(),
+                from_name: "Bob".to_string(),
+                kind: SessionRequestKind::JoinTheirs,
+            }
+        );
+        alice.respond_to_request(true, None);
+        let alice_started_bob = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(ev, NetEvent::SessionStarted { .. })
+        });
+        assert_eq!(
+            alice_started_bob,
+            NetEvent::SessionStarted {
+                peer_id: bob.local_peer_id(),
+                peer_name: "Bob".to_string(),
+                send_snapshot: true,
+                clear_local: false,
+            }
+        );
+        alice.send_message_to(
+            bob.local_peer_id(),
+            NetMessage::BoardSnapshot(BoardSnapshot::from_canvas(&alice_canvas)),
+        );
+
+        let _ = poll_until(&bob, &mut bob_q, |ev| {
+            matches!(ev, NetEvent::SessionStarted { .. })
+        });
+        let bob_snap = poll_until(&bob, &mut bob_q, |ev| {
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::BoardSnapshot(_),
+                    ..
+                }
+            )
+        });
+        let NetEvent::MessageReceived {
+            message: NetMessage::BoardSnapshot(snap),
+            ..
+        } = bob_snap
+        else {
+            unreachable!();
+        };
+        let mut bob_canvas = snap.into_canvas(Camera::default());
+        bob_canvas.set_peer_id_prefix(bob.local_peer_id());
+
+        // Carol joins Alice (Host)
+        carol.send_request(alice_addr, SessionRequestKind::JoinTheirs);
+        let req_carol = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(ev, NetEvent::IncomingRequest { .. })
+        });
+        assert_eq!(
+            req_carol,
+            NetEvent::IncomingRequest {
+                from_peer_id: carol.local_peer_id(),
+                from_name: "Carol".to_string(),
+                kind: SessionRequestKind::JoinTheirs,
+            }
+        );
+        alice.respond_to_request(true, None);
+        let alice_started_carol = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(ev, NetEvent::SessionStarted { .. })
+        });
+        assert_eq!(
+            alice_started_carol,
+            NetEvent::SessionStarted {
+                peer_id: carol.local_peer_id(),
+                peer_name: "Carol".to_string(),
+                send_snapshot: true,
+                clear_local: false,
+            }
+        );
+        // Send snapshot specifically to Carol via send_message_to
+        alice.send_message_to(
+            carol.local_peer_id(),
+            NetMessage::BoardSnapshot(BoardSnapshot::from_canvas(&alice_canvas)),
+        );
+
+        let _ = poll_until(&carol, &mut carol_q, |ev| {
+            matches!(ev, NetEvent::SessionStarted { .. })
+        });
+        let carol_snap = poll_until(&carol, &mut carol_q, |ev| {
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::BoardSnapshot(_),
+                    ..
+                }
+            )
+        });
+        let NetEvent::MessageReceived {
+            message: NetMessage::BoardSnapshot(snap),
+            ..
+        } = carol_snap
+        else {
+            unreachable!();
+        };
+        let mut carol_canvas = snap.into_canvas(Camera::default());
+        carol_canvas.set_peer_id_prefix(carol.local_peer_id());
+
+        assert!(alice.is_host());
+        assert_eq!(alice.connected_peer_count(), 2);
+        assert_eq!(alice.connected_peer_name().as_deref(), Some("Bob, Carol"));
+        assert_eq!(
+            alice.connected_peer_names(),
+            vec![
+                (bob.local_peer_id(), "Bob".to_string()),
+                (carol.local_peer_id(), "Carol".to_string()),
+            ]
+        );
+
+        // Bob draws a stroke and sends it -> Alice receives it AND relays it to Carol
+        bob_canvas.begin_stroke_colored(4.0, StrokeColor::BLUE, WorldPoint::new(50.0, 10.0), 0.6);
+        bob_canvas.append_point(WorldPoint::new(90.0, 40.0), 0.9);
+        let bob_stroke = bob_canvas.end_stroke_returning().unwrap();
+        bob.send_message(NetMessage::StrokeAdded(NetStroke::from(&bob_stroke)));
+
+        let alice_got_bob_stroke = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::StrokeAdded(_),
+                    ..
+                }
+            )
+        });
+        let NetEvent::MessageReceived {
+            from_peer_id,
+            message: NetMessage::StrokeAdded(s_alice),
+        } = alice_got_bob_stroke
+        else {
+            unreachable!();
+        };
+        assert_eq!(from_peer_id, bob.local_peer_id());
+        alice_canvas.apply_remote_stroke(s_alice.into_core());
+        assert!(alice_canvas.stroke_by_id(bob_stroke.id).is_some());
+
+        let carol_got_bob_stroke = poll_until(&carol, &mut carol_q, |ev| {
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::StrokeAdded(_),
+                    ..
+                }
+            )
+        });
+        let NetEvent::MessageReceived {
+            message: NetMessage::StrokeAdded(s_carol),
+            ..
+        } = carol_got_bob_stroke
+        else {
+            unreachable!();
+        };
+        carol_canvas.apply_remote_stroke(s_carol.into_core());
+        assert!(carol_canvas.stroke_by_id(bob_stroke.id).is_some());
+
+        // Carol disconnects -> Alice gets remaining_peers == 1; Alice & Bob remain connected
+        carol.disconnect();
+        let carol_disc = poll_until(&alice, &mut alice_q, |ev| {
+            matches!(ev, NetEvent::PeerDisconnected { .. })
+        });
+        assert!(matches!(
+            carol_disc,
+            NetEvent::PeerDisconnected {
+                peer_id,
+                ref peer_name,
+                remaining_peers: 1,
+                ..
+            } if peer_id == carol.local_peer_id() && peer_name == "Carol"
+        ));
+        assert!(alice.is_connected());
+        assert_eq!(alice.connected_peer_count(), 1);
+        assert!(bob.is_connected());
+
+        // Alice & Bob exchange another stroke after Carol left
+        alice_canvas.begin_stroke_colored(6.0, StrokeColor::GREEN, WorldPoint::new(5.0, 5.0), 0.7);
+        alice_canvas.append_point(WorldPoint::new(15.0, 25.0), 0.7);
+        let alice_stroke2 = alice_canvas.end_stroke_returning().unwrap();
+        alice.send_message(NetMessage::StrokeAdded(NetStroke::from(&alice_stroke2)));
+
+        let bob_got_alice_stroke = poll_until(&bob, &mut bob_q, |ev| {
+            matches!(
+                ev,
+                NetEvent::MessageReceived {
+                    message: NetMessage::StrokeAdded(_),
+                    ..
+                }
+            )
+        });
+        let NetEvent::MessageReceived {
+            message: NetMessage::StrokeAdded(s_bob2),
+            ..
+        } = bob_got_alice_stroke
+        else {
+            unreachable!();
+        };
+        bob_canvas.apply_remote_stroke(s_bob2.into_core());
+        assert!(bob_canvas.stroke_by_id(alice_stroke2.id).is_some());
     }
 }

@@ -1,12 +1,13 @@
 use crate::{
-    BBox, Camera, CanvasState, MediaAsset, MediaItem, MediaKind, Stroke, StrokeColor, WorldPoint,
+    BBox, Camera, CanvasState, MediaAsset, MediaItem, MediaKind, Stroke, StrokeColor, UndoAction,
+    WorldPoint,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
 use std::path::Path;
 
 const SCHEMA_VERSION: &str = "1";
 const POINT_BYTES: usize = 20;
+const MAX_PERSISTED_HISTORY: usize = 100;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -40,6 +41,12 @@ CREATE TABLE IF NOT EXISTS media_items (
     width REAL NOT NULL,
     height REAL NOT NULL,
     rotation REAL NOT NULL DEFAULT 0.0
+);
+CREATE TABLE IF NOT EXISTS history (
+    stack TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (stack, seq)
 );
 ";
 
@@ -168,8 +175,7 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
     tx.execute("DELETE FROM media_assets", [])
         .map_err(|e| format!("Leeren der Tabelle 'media_assets' fehlgeschlagen: {e}"))?;
 
-    let referenced_asset_ids: HashSet<u64> =
-        state.media_items().iter().map(|m| m.asset_id).collect();
+    let referenced_asset_ids = state.referenced_media_asset_ids();
     let mut assets: Vec<&MediaAsset> = state
         .media_assets()
         .iter()
@@ -226,6 +232,31 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
                     item.rotation,
                 ])
                 .map_err(|e| format!("Einfügen von MediaItem {} fehlgeschlagen: {e}", item.id))?;
+        }
+    }
+
+    tx.execute("DELETE FROM history", [])
+        .map_err(|e| format!("Leeren der Tabelle 'history' fehlgeschlagen: {e}"))?;
+
+    {
+        let mut insert_history = tx
+            .prepare_cached("INSERT INTO history (stack, seq, payload) VALUES (?1, ?2, ?3)")
+            .map_err(|e| format!("History-Insert-Statement fehlgeschlagen: {e}"))?;
+
+        for (stack_name, entries) in [("undo", state.undo_stack()), ("redo", state.redo_stack())] {
+            let start = entries.len().saturating_sub(MAX_PERSISTED_HISTORY);
+            for (seq, action) in entries[start..].iter().enumerate() {
+                let seq_i64 = i64::try_from(seq)
+                    .map_err(|_| format!("History-Sequenz {seq} überschreitet i64-Bereich"))?;
+                let payload = serde_json::to_string(action).map_err(|e| {
+                    format!("History-Serialisierung ({stack_name}/{seq}) fehlgeschlagen: {e}")
+                })?;
+                insert_history
+                    .execute(params![stack_name, seq_i64, payload])
+                    .map_err(|e| {
+                        format!("Einfügen von History ({stack_name}/{seq}) fehlgeschlagen: {e}")
+                    })?;
+            }
         }
     }
 
@@ -537,12 +568,38 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
             (Vec::new(), Vec::new())
         };
 
-    Ok(CanvasState::from_loaded_with_media(
-        loaded_strokes,
-        loaded_assets,
-        loaded_items,
-        camera,
-    ))
+    let mut state =
+        CanvasState::from_loaded_with_media(loaded_strokes, loaded_assets, loaded_items, camera);
+
+    if table_exists(&conn, "history")? {
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        if let Ok(mut hist_stmt) =
+            conn.prepare("SELECT stack, payload FROM history ORDER BY seq ASC")
+        {
+            if let Ok(mut hist_rows) = hist_stmt.query([]) {
+                while let Ok(Some(row)) = hist_rows.next() {
+                    let Ok(stack) = row.get::<_, String>(0) else {
+                        continue;
+                    };
+                    let Ok(payload) = row.get::<_, String>(1) else {
+                        continue;
+                    };
+                    let Ok(action) = serde_json::from_str::<UndoAction>(&payload) else {
+                        continue;
+                    };
+                    match stack.as_str() {
+                        "undo" => undo.push(action),
+                        "redo" => redo.push(action),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        state.set_history_stacks(undo, redo);
+    }
+
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -937,6 +994,73 @@ mod tests {
         assert_eq!(stroke.points.len(), 2);
         assert_eq!(stroke.points[0].pos, WorldPoint::new(100.0, -50.0));
         assert_eq!(stroke.points[1].pos, WorldPoint::new(220.0, 75.0));
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_persistent_undo_redo_across_save_and_load() {
+        let path = temp_board_path("persistent_undo_redo");
+        cleanup_sqlite_files(&path);
+
+        let mut state = CanvasState::new();
+        state.begin_stroke_colored(4.0, StrokeColor::BLUE, WorldPoint::new(0.0, 0.0), 0.5);
+        state.append_point(WorldPoint::new(25.0, 30.0), 0.8);
+        let stroke1 = state.end_stroke_returning().unwrap();
+
+        let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
+        let asset_id = state.add_media_asset("image/png".to_string(), png_bytes.clone());
+        let item_ids = state.add_media_items_with_undo(vec![(
+            asset_id,
+            MediaKind::Image,
+            100.0,
+            200.0,
+            320.0,
+            240.0,
+        )]);
+        assert_eq!(item_ids.len(), 1);
+
+        // 1x Undo: removes the media item, moving it onto redo_stack
+        assert!(state.undo());
+        assert_eq!(state.stroke_count(), 1);
+        assert!(state.media_items().is_empty());
+        assert!(state.can_undo());
+        assert!(state.can_redo());
+
+        save_board(&path, &state).expect("save_board with history should succeed");
+        let mut loaded = load_board(&path).expect("load_board with history should succeed");
+
+        assert!(loaded.can_undo());
+        assert!(loaded.can_redo());
+        assert_eq!(loaded.stroke_count(), 1);
+        assert!(loaded.media_items().is_empty());
+        // Media asset referenced only by redo_stack must still be persisted and loaded
+        let loaded_asset = loaded
+            .media_asset(asset_id)
+            .expect("media asset from redo_stack should be persisted");
+        assert_eq!(loaded_asset.data, png_bytes);
+
+        // Redo restores the media item cleanly
+        assert!(loaded.redo());
+        assert!(!loaded.can_redo());
+        assert_eq!(loaded.media_items().len(), 1);
+        assert_eq!(loaded.media_items()[0].id, item_ids[0]);
+        assert_eq!(loaded.media_items()[0].asset_id, asset_id);
+
+        // Undo twice reverts the media item and then the stroke
+        assert!(loaded.undo());
+        assert!(loaded.media_items().is_empty());
+        assert_eq!(loaded.stroke_count(), 1);
+
+        assert!(loaded.undo());
+        assert!(!loaded.can_undo());
+        assert_eq!(loaded.stroke_count(), 0);
+
+        // Redo brings stroke 1 back with its original ID and color
+        assert!(loaded.redo());
+        assert_eq!(loaded.stroke_count(), 1);
+        let restored_stroke = loaded.stroke_by_id(stroke1.id).unwrap();
+        assert_eq!(restored_stroke.color, StrokeColor::BLUE);
 
         cleanup_sqlite_files(&path);
     }

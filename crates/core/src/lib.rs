@@ -1,6 +1,6 @@
 pub mod storage;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorldPoint {
     pub x: f64,
     pub y: f64,
@@ -12,7 +12,7 @@ impl WorldPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BBox {
     pub min_x: f64,
     pub min_y: f64,
@@ -68,7 +68,7 @@ impl BBox {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StrokePoint {
     pub pos: WorldPoint,
     pub pressure: f32,
@@ -99,7 +99,7 @@ impl rstar::RTreeObject for StrokeRTreeEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StrokeColor {
     pub r: f32,
     pub g: f32,
@@ -149,7 +149,7 @@ impl Default for StrokeColor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stroke {
     pub id: u64,
     pub points: Vec<StrokePoint>,
@@ -323,7 +323,7 @@ impl Camera {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MediaKind {
     Image,
     PdfPage { page_index: u32 }, // 1-based page index
@@ -336,7 +336,7 @@ pub struct MediaAsset {
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MediaItem {
     pub id: u64,
     pub asset_id: u64,
@@ -427,8 +427,8 @@ pub enum HistoryDelta {
     RestoreAll,
 }
 
-#[derive(Debug, Clone)]
-enum UndoAction {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum UndoAction {
     AddStroke(Stroke),
     EraseStrokes(Vec<Stroke>),
     AddMediaItems(Vec<MediaItem>),
@@ -901,6 +901,115 @@ impl CanvasState {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    pub(crate) fn undo_stack(&self) -> &[UndoAction] {
+        &self.undo_stack
+    }
+
+    pub(crate) fn redo_stack(&self) -> &[UndoAction] {
+        &self.redo_stack
+    }
+
+    pub(crate) fn referenced_media_asset_ids(&self) -> std::collections::HashSet<u64> {
+        let mut ids: std::collections::HashSet<u64> =
+            self.media_items.iter().map(|m| m.asset_id).collect();
+        for action in self.undo_stack.iter().chain(self.redo_stack.iter()) {
+            match action {
+                UndoAction::AddStroke(_) | UndoAction::EraseStrokes(_) => {}
+                UndoAction::AddMediaItems(items) => {
+                    ids.extend(items.iter().map(|m| m.asset_id));
+                }
+                UndoAction::TransformMedia { before, after } => {
+                    ids.insert(before.asset_id);
+                    ids.insert(after.asset_id);
+                }
+                UndoAction::RemoveMediaItem(item) => {
+                    ids.insert(item.asset_id);
+                }
+                UndoAction::Clear { media_items, .. } => {
+                    ids.extend(media_items.iter().map(|m| m.asset_id));
+                }
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn set_history_stacks(&mut self, undo: Vec<UndoAction>, redo: Vec<UndoAction>) {
+        for action in undo.iter().chain(redo.iter()) {
+            match action {
+                UndoAction::AddStroke(s) => {
+                    Self::bump_counter_for_id(&mut self.next_id, s.id, self.id_prefix);
+                }
+                UndoAction::EraseStrokes(strokes) => {
+                    for s in strokes {
+                        Self::bump_counter_for_id(&mut self.next_id, s.id, self.id_prefix);
+                    }
+                }
+                UndoAction::AddMediaItems(items) => {
+                    for item in items {
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_item_id,
+                            item.id,
+                            self.id_prefix,
+                        );
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_asset_id,
+                            item.asset_id,
+                            self.id_prefix,
+                        );
+                    }
+                }
+                UndoAction::TransformMedia { before, after } => {
+                    for item in [before, after] {
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_item_id,
+                            item.id,
+                            self.id_prefix,
+                        );
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_asset_id,
+                            item.asset_id,
+                            self.id_prefix,
+                        );
+                    }
+                }
+                UndoAction::RemoveMediaItem(item) => {
+                    Self::bump_counter_for_id(
+                        &mut self.next_media_item_id,
+                        item.id,
+                        self.id_prefix,
+                    );
+                    Self::bump_counter_for_id(
+                        &mut self.next_media_asset_id,
+                        item.asset_id,
+                        self.id_prefix,
+                    );
+                }
+                UndoAction::Clear {
+                    strokes,
+                    media_items,
+                } => {
+                    for s in strokes {
+                        Self::bump_counter_for_id(&mut self.next_id, s.id, self.id_prefix);
+                    }
+                    for item in media_items {
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_item_id,
+                            item.id,
+                            self.id_prefix,
+                        );
+                        Self::bump_counter_for_id(
+                            &mut self.next_media_asset_id,
+                            item.asset_id,
+                            self.id_prefix,
+                        );
+                    }
+                }
+            }
+        }
+        self.undo_stack = undo;
+        self.redo_stack = redo;
     }
 
     fn remove_media_items(&mut self, items: &[MediaItem]) {

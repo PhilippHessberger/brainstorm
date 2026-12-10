@@ -1850,28 +1850,52 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     net_status_row.append(&disconnect_btn);
     net_box.append(&net_status_row);
 
-    let reset_net_ui_disconnected: Rc<dyn Fn(&str)> = {
-        let net_connected_state = Rc::clone(&net_connected_state);
+    let update_net_status_ui: Rc<dyn Fn()> = {
+        let net_manager = Rc::clone(&net_manager);
         let net_status_label = net_status_label.clone();
         let disconnect_btn = disconnect_btn.clone();
-        let gpu_state = Rc::clone(&gpu_state);
+        let net_connected_state = Rc::clone(&net_connected_state);
         let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
-        let status_label = status_label.clone();
-        let queue_both = Rc::clone(&queue_both);
         let synced_asset_ids = Rc::clone(&synced_asset_ids);
-        Rc::new(move |status_msg: &str| {
-            net_connected_state.set(false);
-            synced_asset_ids.borrow_mut().clear();
-            net_status_label.set_text("Nicht verbunden");
-            disconnect_btn.set_visible(false);
-            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
-                gpu.renderer.set_remote_cursor(None);
+        Rc::new(move || {
+            let peers = net_manager.connected_peer_names();
+            if peers.is_empty() {
+                net_status_label.set_text("Nicht verbunden");
+                disconnect_btn.set_visible(false);
+                net_connected_state.set(false);
+                synced_asset_ids.borrow_mut().clear();
+            } else {
+                let names = peers
+                    .iter()
+                    .map(|(_, n)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                net_status_label.set_text(&format!("Verbunden ({}): {}", peers.len(), names));
+                disconnect_btn.set_label(if peers.len() > 1 {
+                    "Alle trennen"
+                } else {
+                    "Trennen"
+                });
+                disconnect_btn.set_visible(true);
+                net_connected_state.set(true);
             }
             for da in active_hex_drawing_areas.borrow().iter() {
                 da.queue_draw();
             }
-            status_label.set_text(status_msg);
-            queue_both();
+        })
+    };
+
+    type RebuildCallback = Rc<dyn Fn()>;
+    let rebuild_toolbars_cell: Rc<RefCell<Option<RebuildCallback>>> = Rc::new(RefCell::new(None));
+    let schedule_rebuild: Rc<dyn Fn()> = {
+        let rebuild_toolbars_cell = Rc::clone(&rebuild_toolbars_cell);
+        Rc::new(move || {
+            let cell = Rc::clone(&rebuild_toolbars_cell);
+            glib::idle_add_local_once(move || {
+                if let Some(ref f) = *cell.borrow() {
+                    f();
+                }
+            });
         })
     };
 
@@ -2200,11 +2224,21 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
     {
         let net_manager = Rc::clone(&net_manager);
-        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
+        let gpu_state = Rc::clone(&gpu_state);
+        let update_net_status_ui = Rc::clone(&update_net_status_ui);
+        let schedule_rebuild = Rc::clone(&schedule_rebuild);
+        let queue_both = Rc::clone(&queue_both);
+        let status_label = status_label.clone();
         let maybe_prompt_save_after_disconnect = Rc::clone(&maybe_prompt_save_after_disconnect);
         disconnect_btn.connect_clicked(move |_| {
+            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                gpu.renderer.clear_remote_cursors();
+            }
             net_manager.disconnect();
-            reset_net_ui_disconnected("LAN-Verbindung getrennt");
+            update_net_status_ui();
+            schedule_rebuild();
+            status_label.set_text("LAN-Verbindung getrennt");
+            queue_both();
             maybe_prompt_save_after_disconnect();
         });
     }
@@ -2629,19 +2663,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     };
 
     // Dynamic Modular Floating Toolbars builder
-    type RebuildCallback = Rc<dyn Fn()>;
-    let rebuild_toolbars_cell: Rc<RefCell<Option<RebuildCallback>>> = Rc::new(RefCell::new(None));
-    let schedule_rebuild: Rc<dyn Fn()> = {
-        let rebuild_toolbars_cell = Rc::clone(&rebuild_toolbars_cell);
-        Rc::new(move || {
-            let cell = Rc::clone(&rebuild_toolbars_cell);
-            glib::idle_add_local_once(move || {
-                if let Some(ref f) = *cell.borrow() {
-                    f();
-                }
-            });
-        })
-    };
 
     let rebuild_toolbars: Rc<dyn Fn()> = {
         let canvas_overlay = canvas_overlay.clone();
@@ -3595,6 +3616,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             let world_pt = canvas_state.borrow().camera.screen_to_world(x, y, vw, vh);
             let c = active_color.get();
             net_manager.send_message(NetMessage::CursorMove {
+                peer_id: net_manager.local_peer_id(),
                 x: world_pt.x,
                 y: world_pt.y,
                 color: [c.r, c.g, c.b],
@@ -4645,14 +4667,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let incoming_banner = incoming_banner.clone();
         let incoming_label = incoming_label.clone();
         let pending_request_kind = Rc::clone(&pending_request_kind);
-        let net_status_label = net_status_label.clone();
-        let disconnect_btn = disconnect_btn.clone();
-        let net_connected_state = Rc::clone(&net_connected_state);
-        let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
         let canvas_state = Rc::clone(&canvas_state);
         let clear_all_textures = Rc::clone(&clear_all_textures);
         let clear_local_board_for_session = Rc::clone(&clear_local_board_for_session);
-        let reset_net_ui_disconnected = Rc::clone(&reset_net_ui_disconnected);
+        let update_net_status_ui = Rc::clone(&update_net_status_ui);
+        let schedule_rebuild = Rc::clone(&schedule_rebuild);
         let selected_media_id = Rc::clone(&selected_media_id);
         let transform_drag = Rc::clone(&transform_drag);
         let sync_history_buttons = Rc::clone(&sync_history_buttons);
@@ -4697,7 +4716,11 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
             for event in net_manager.poll_events() {
                 match event {
-                    NetEvent::IncomingRequest { from_name, kind } => {
+                    NetEvent::IncomingRequest {
+                        from_peer_id: _,
+                        from_name,
+                        kind,
+                    } => {
                         pending_request_kind.set(Some(kind));
                         let msg = match kind {
                             SessionRequestKind::ShareMine => {
@@ -4719,6 +4742,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         status_label.set_text(&format!("{by_name} hat die Einladung abgelehnt"));
                     }
                     NetEvent::SessionStarted {
+                        peer_id,
                         peer_name,
                         send_snapshot,
                         clear_local,
@@ -4739,22 +4763,21 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 }
                                 BoardSnapshot::from_canvas(&state)
                             };
-                            net_manager.send_message(NetMessage::BoardSnapshot(snap));
+                            net_manager.send_message_to(peer_id, NetMessage::BoardSnapshot(snap));
                             joined_remote_session.set(false);
                         } else {
                             joined_remote_session
                                 .set(clear_local && current_file.borrow().is_none());
                         }
-                        net_connected_state.set(true);
-                        net_status_label.set_text(&format!("Verbunden mit {peer_name} (Live)"));
-                        disconnect_btn.set_visible(true);
-                        for da in active_hex_drawing_areas.borrow().iter() {
-                            da.queue_draw();
-                        }
+                        update_net_status_ui();
+                        schedule_rebuild();
                         status_label.set_text(&format!("Verbunden mit {peer_name} (Live)"));
                         queue_both();
                     }
-                    NetEvent::MessageReceived(msg) => match msg {
+                    NetEvent::MessageReceived {
+                        from_peer_id,
+                        message,
+                    } => match message {
                         NetMessage::BoardSnapshot(snap) => {
                             let cam = canvas_state.borrow().camera;
                             let mut next = snap.into_canvas(cam);
@@ -4813,22 +4836,61 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         NetMessage::BoardCleared => {
                             clear_local_board_for_session();
                         }
-                        NetMessage::CursorMove { x, y, color } => {
+                        NetMessage::CursorMove {
+                            peer_id,
+                            x,
+                            y,
+                            color,
+                        } => {
+                            let cid = if peer_id != 0 { peer_id } else { from_peer_id };
                             if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
                                 gpu.renderer
-                                    .set_remote_cursor(Some((WorldPoint::new(x, y), color)));
+                                    .set_remote_cursor(cid, Some((WorldPoint::new(x, y), color)));
                             }
                             gl_area.queue_render();
                         }
                         NetMessage::Disconnect => {
-                            reset_net_ui_disconnected("Partner hat die Verbindung getrennt");
-                            maybe_prompt_save_after_disconnect();
+                            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                                gpu.renderer.set_remote_cursor(from_peer_id, None);
+                            }
+                            update_net_status_ui();
+                            if !net_manager.is_connected() {
+                                if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                                    gpu.renderer.clear_remote_cursors();
+                                }
+                                schedule_rebuild();
+                                maybe_prompt_save_after_disconnect();
+                            }
+                            status_label.set_text("Partner hat die Verbindung getrennt");
+                            queue_both();
                         }
                         NetMessage::SessionRequest { .. } | NetMessage::SessionResponse { .. } => {}
                     },
-                    NetEvent::PeerDisconnected { reason } => {
-                        reset_net_ui_disconnected(&format!("Verbindung beendet: {reason}"));
-                        maybe_prompt_save_after_disconnect();
+                    NetEvent::PeerDisconnected {
+                        peer_id,
+                        peer_name,
+                        reason,
+                        remaining_peers,
+                    } => {
+                        if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                            gpu.renderer.set_remote_cursor(peer_id, None);
+                        }
+                        if remaining_peers > 0 {
+                            update_net_status_ui();
+                            status_label.set_text(&format!(
+                                "{peer_name} hat die Session verlassen ({remaining_peers} noch verbunden)"
+                            ));
+                            queue_both();
+                        } else {
+                            if let Some(gpu) = gpu_state.borrow_mut().as_mut() {
+                                gpu.renderer.clear_remote_cursors();
+                            }
+                            update_net_status_ui();
+                            schedule_rebuild();
+                            status_label.set_text(&format!("Verbindung getrennt ({reason})"));
+                            queue_both();
+                            maybe_prompt_save_after_disconnect();
+                        }
                     }
                     NetEvent::Error(err) => {
                         status_label.set_text(&format!("Netzwerk-Fehler: {err}"));
@@ -4839,6 +4901,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             glib::ControlFlow::Continue
         });
     }
+
+    sync_history_buttons();
 
     if let Some(msg) = initial_status {
         status_label.set_text(&msg);

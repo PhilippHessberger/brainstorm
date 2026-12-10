@@ -75,7 +75,7 @@ pub struct GpuRenderer {
     pub instances: Vec<CapsuleInstance>,
     pub poly_verts: Vec<PolyVertex>,
     queried_entries: Vec<(u64, usize)>,
-    remote_cursor: Option<(WorldPoint, [f32; 3])>,
+    remote_cursors: HashMap<u32, (WorldPoint, [f32; 3])>,
 }
 
 struct GridUniforms {
@@ -383,12 +383,23 @@ impl GpuRenderer {
             instances: Vec::new(),
             poly_verts: Vec::new(),
             queried_entries: Vec::new(),
-            remote_cursor: None,
+            remote_cursors: HashMap::new(),
         })
     }
 
-    pub fn set_remote_cursor(&mut self, cursor: Option<(WorldPoint, [f32; 3])>) {
-        self.remote_cursor = cursor;
+    pub fn set_remote_cursor(&mut self, peer_id: u32, cursor: Option<(WorldPoint, [f32; 3])>) {
+        match cursor {
+            Some(c) => {
+                self.remote_cursors.insert(peer_id, c);
+            }
+            None => {
+                self.remote_cursors.remove(&peer_id);
+            }
+        }
+    }
+
+    pub fn clear_remote_cursors(&mut self) {
+        self.remote_cursors.clear();
     }
 
     pub fn upload_decoded_texture(&mut self, asset_id: u64, page_index: u32, img: &DecodedImage) {
@@ -1252,7 +1263,7 @@ impl GpuRenderer {
 
             // Remote-Cursor in der Hauptansicht
             if !is_overview {
-                if let Some((pos, [r, g, b])) = self.remote_cursor {
+                for &(pos, [r, g, b]) in self.remote_cursors.values() {
                     let (sx, sy) = camera.world_to_screen(pos, logical_w, logical_h);
                     if sx.is_finite()
                         && sy.is_finite()
