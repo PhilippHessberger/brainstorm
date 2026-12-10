@@ -656,6 +656,7 @@ struct TileDragContext {
     overlay: Overlay,
     drop_zones: Rc<RefCell<Vec<TileDropZone>>>,
     active_drag: Rc<RefCell<Option<ActiveTileDrag>>>,
+    on_drop_empty: Rc<RefCell<Option<TileDropCallback>>>,
 }
 
 impl TileDragContext {
@@ -664,13 +665,20 @@ impl TileDragContext {
             overlay,
             drop_zones: Rc::new(RefCell::new(Vec::new())),
             active_drag: Rc::new(RefCell::new(None)),
+            on_drop_empty: Rc::new(RefCell::new(None)),
         }
+    }
+
+    fn set_on_drop_empty<F>(&self, on_drop: F)
+    where
+        F: Fn(ToolItemId) + 'static,
+    {
+        *self.on_drop_empty.borrow_mut() = Some(Rc::new(on_drop));
     }
 
     fn clear(&self) {
         if let Some(drag) = self.active_drag.borrow_mut().take() {
             self.overlay.remove_overlay(&drag.preview);
-            drag.source_widget.remove_css_class("hex-tile-dragging");
             drag.source_widget.set_opacity(1.0);
         }
         self.drop_zones.borrow_mut().clear();
@@ -717,8 +725,8 @@ fn attach_tile_drag_source(
             }
 
             let preview_w: gtk4::Widget = preview.upcast();
+            preview_w.add_css_class("hex-tile-dragging");
             drag_ctx.overlay.add_overlay(&preview_w);
-            w_for_begin.add_css_class("hex-tile-dragging");
             w_for_begin.set_opacity(0.35);
 
             *drag_ctx.active_drag.borrow_mut() = Some(ActiveTileDrag {
@@ -805,6 +813,11 @@ fn attach_tile_drag_source(
 
             if let Some((_, on_drop)) = best_match {
                 on_drop(state.item);
+            } else {
+                let empty_cb = drag_ctx.on_drop_empty.borrow().clone();
+                if let Some(on_empty) = empty_cb {
+                    on_empty(state.item);
+                }
             }
         });
     }
@@ -1445,12 +1458,20 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
     type RebuildCallback = Rc<dyn Fn()>;
     let rebuild_toolbars_cell: Rc<RefCell<Option<RebuildCallback>>> = Rc::new(RefCell::new(None));
+    let rebuild_pending = Rc::new(Cell::new(false));
     let schedule_rebuild: Rc<dyn Fn()> = {
         let rebuild_toolbars_cell = Rc::clone(&rebuild_toolbars_cell);
+        let rebuild_pending = Rc::clone(&rebuild_pending);
         Rc::new(move || {
+            if rebuild_pending.replace(true) {
+                return;
+            }
             let cell = Rc::clone(&rebuild_toolbars_cell);
-            glib::idle_add_local_once(move || {
-                if let Some(ref f) = *cell.borrow() {
+            let pending = Rc::clone(&rebuild_pending);
+            glib::MainContext::default().invoke_local(move || {
+                pending.set(false);
+                let cb = cell.borrow().clone();
+                if let Some(f) = cb {
                     f();
                 }
             });
@@ -3344,7 +3365,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
 
                 // Real hexagon tiles
-                for (cell_idx, &cell) in tb.cells.iter().enumerate() {
+                for &cell in &tb.cells {
                     let item = cell.item;
                     let color_fill = item.stroke_color();
                     let is_active = match item {
@@ -3373,7 +3394,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     } else {
                         None
                     };
-                    let foreground = item_foreground(item, menu_popover);
+                    let foreground =
+                        if editing && matches!(item, ToolItemId::Theme | ToolItemId::Network) {
+                            HexForeground::None
+                        } else {
+                            item_foreground(item, menu_popover)
+                        };
                     let live_active = if item == ToolItemId::Network {
                         Some(Rc::clone(&net_connected_state))
                     } else {
@@ -3418,11 +3444,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let tile_widget: gtk4::Widget = tile.clone().upcast();
 
                     if editing {
-                        tile.add_css_class(if cell_idx % 2 == 0 {
-                            "hex-tile-wiggle"
-                        } else {
-                            "hex-tile-wiggle-alt"
-                        });
                         attach_tile_drag_source(&tile_drag_ctx, &tile_widget, item, tile_w, tile_h);
 
                         let toolbar_layout = Rc::clone(&toolbar_layout);
@@ -3754,7 +3775,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let hidden_count = layout_snapshot.hidden_items.len();
                 for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
                     let color_fill = hidden_item.stroke_color();
-                    let foreground = item_foreground(hidden_item, None);
+                    let foreground =
+                        if matches!(hidden_item, ToolItemId::Theme | ToolItemId::Network) {
+                            HexForeground::None
+                        } else {
+                            item_foreground(hidden_item, None)
+                        };
                     let (hidden_tile, _, _) = build_hex_tile(
                         false,
                         HexTileStyle {
@@ -3770,11 +3796,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         &active_hex_drawing_areas,
                     );
                     hidden_tile.add_css_class("hidden-tray");
-                    hidden_tile.add_css_class(if idx % 2 == 0 {
-                        "hex-tile-wiggle"
-                    } else {
-                        "hex-tile-wiggle-alt"
-                    });
                     let hidden_w: gtk4::Widget = hidden_tile.clone().upcast();
                     attach_tile_drag_source(
                         &tile_drag_ctx,
@@ -4620,36 +4641,22 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     gl_area.add_controller(drop_target);
 
     // Drag & Drop onto empty canvas in Edit Mode deletes color tiles
-    let tile_delete_drop_target =
-        gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
     {
         let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
         let toolbar_layout = Rc::clone(&toolbar_layout);
         let schedule_rebuild = Rc::clone(&schedule_rebuild);
         let status_label = status_label.clone();
-        tile_delete_drop_target.connect_drop(move |_target, value, _x, _y| {
-            if !toolbar_edit_mode.get() {
-                return false;
-            }
-            let Ok(src_token) = value.get::<String>() else {
-                return false;
-            };
-            let Some(src_item) = ToolItemId::from_token(&src_token) else {
-                return false;
-            };
-            if src_item.stroke_color().is_none() {
-                return false;
+        tile_drag_ctx.set_on_drop_empty(move |src_item| {
+            if !toolbar_edit_mode.get() || src_item.stroke_color().is_none() {
+                return;
             }
             if toolbar_layout.borrow_mut().delete_color_item(src_item) {
                 toolbar_layout.borrow().save();
                 schedule_rebuild();
                 status_label.set_text("Farbe entfernt");
-                return true;
             }
-            false
         });
     }
-    gl_area.add_controller(tile_delete_drop_target);
 
     // Scroll Pan & Zoom (EventControllerScroll: Touchpad 2-Finger-Scroll vs. Ctrl/Wheel Zoom)
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
