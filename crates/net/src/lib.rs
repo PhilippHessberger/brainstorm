@@ -764,7 +764,7 @@ fn generate_peer_id() -> u32 {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let id = (x as u32) ^ ((x >> 32) as u32);
+    let id = ((x as u32) ^ ((x >> 32) as u32)) & 0x7FFF_FFFF;
     if id == 0 {
         1
     } else {

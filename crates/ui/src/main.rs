@@ -2139,6 +2139,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let save_to_path_returning: Rc<dyn Fn(PathBuf) -> bool> = {
         let canvas_state = Rc::clone(&canvas_state);
         let current_file = Rc::clone(&current_file);
+        let window = window.clone();
         let status_label = status_label.clone();
         let set_dirty = Rc::clone(&set_dirty);
         let joined_remote_session = Rc::clone(&joined_remote_session);
@@ -2163,6 +2164,14 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 }
                 Err(err) => {
                     status_label.set_text(&format!("Fehler beim Speichern: {err}"));
+                    let dialog = gtk4::AlertDialog::builder()
+                        .message("Fehler beim Speichern")
+                        .detail(&err)
+                        .buttons(["OK"])
+                        .default_button(0)
+                        .modal(true)
+                        .build();
+                    dialog.show(Some(&window));
                     false
                 }
             }

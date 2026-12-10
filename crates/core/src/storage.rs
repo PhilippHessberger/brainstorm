@@ -143,8 +143,7 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
 
         let mut blob = Vec::new();
         for stroke in strokes {
-            let id_i64 = i64::try_from(stroke.id)
-                .map_err(|_| format!("Strich-ID {} überschreitet i64-Bereich", stroke.id))?;
+            let id_i64 = stroke.id as i64;
             let bounds = stroke.bounds.unwrap_or(BBox {
                 min_x: 0.0,
                 min_y: 0.0,
@@ -189,8 +188,7 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
             .map_err(|e| format!("MediaAsset-Insert-Statement fehlgeschlagen: {e}"))?;
 
         for asset in assets {
-            let id_i64 = i64::try_from(asset.id)
-                .map_err(|_| format!("MediaAsset-ID {} überschreitet i64-Bereich", asset.id))?;
+            let id_i64 = asset.id as i64;
             insert_asset
                 .execute(params![id_i64, asset.mime.as_str(), asset.data.as_slice()])
                 .map_err(|e| format!("Einfügen von MediaAsset {} fehlgeschlagen: {e}", asset.id))?;
@@ -210,11 +208,8 @@ pub fn save_board(path: &Path, state: &CanvasState) -> Result<(), String> {
             .map_err(|e| format!("MediaItem-Insert-Statement fehlgeschlagen: {e}"))?;
 
         for item in media_items {
-            let id_i64 = i64::try_from(item.id)
-                .map_err(|_| format!("MediaItem-ID {} überschreitet i64-Bereich", item.id))?;
-            let asset_id_i64 = i64::try_from(item.asset_id).map_err(|_| {
-                format!("MediaAsset-ID {} überschreitet i64-Bereich", item.asset_id)
-            })?;
+            let id_i64 = item.id as i64;
+            let asset_id_i64 = item.asset_id as i64;
             let (kind_str, page_index_i64) = match item.kind {
                 MediaKind::Image => ("image", 0_i64),
                 MediaKind::PdfPage { page_index } => ("pdf_page", i64::from(page_index)),
@@ -429,8 +424,7 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
         let id_i64: i64 = row
             .get(0)
             .map_err(|e| format!("Ungültige Strich-ID: {e}"))?;
-        let id = u64::try_from(id_i64)
-            .map_err(|_| format!("Negative Strich-ID in Datenbank: {id_i64}"))?;
+        let id = id_i64 as u64;
         let base_width: f64 = row
             .get(1)
             .map_err(|e| format!("Ungültige Strichbreite für ID {id}: {e}"))?;
@@ -453,6 +447,7 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
         decode_points(&blob, &mut stroke)?;
         loaded_strokes.push(stroke);
     }
+    loaded_strokes.sort_unstable_by_key(|s| s.id);
 
     let (loaded_assets, loaded_items) =
         if table_exists(&conn, "media_assets")? && table_exists(&conn, "media_items")? {
@@ -471,8 +466,7 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
                 let id_i64: i64 = row
                     .get(0)
                     .map_err(|e| format!("Ungültige MediaAsset-ID: {e}"))?;
-                let id = u64::try_from(id_i64)
-                    .map_err(|_| format!("Negative MediaAsset-ID in Datenbank: {id_i64}"))?;
+                let id = id_i64 as u64;
                 let mime: String = row
                     .get(1)
                     .map_err(|e| format!("Ungültiger MIME-Typ für MediaAsset {id}: {e}"))?;
@@ -505,13 +499,11 @@ pub fn load_board(path: &Path) -> Result<CanvasState, String> {
                 let id_i64: i64 = row
                     .get(0)
                     .map_err(|e| format!("Ungültige MediaItem-ID: {e}"))?;
-                let id = u64::try_from(id_i64)
-                    .map_err(|_| format!("Negative MediaItem-ID in Datenbank: {id_i64}"))?;
+                let id = id_i64 as u64;
                 let asset_id_i64: i64 = row
                     .get(1)
                     .map_err(|e| format!("Ungültige asset_id für MediaItem {id}: {e}"))?;
-                let asset_id = u64::try_from(asset_id_i64)
-                    .map_err(|_| format!("Negative asset_id für MediaItem {id}: {asset_id_i64}"))?;
+                let asset_id = asset_id_i64 as u64;
                 let kind_str: String = row
                     .get(2)
                     .map_err(|e| format!("Ungültiger Media-Typ für MediaItem {id}: {e}"))?;
@@ -1061,6 +1053,47 @@ mod tests {
         assert_eq!(loaded.stroke_count(), 1);
         let restored_stroke = loaded.stroke_by_id(stroke1.id).unwrap();
         assert_eq!(restored_stroke.color, StrokeColor::BLUE);
+
+        cleanup_sqlite_files(&path);
+    }
+
+    #[test]
+    fn test_save_and_load_with_high_bit_peer_ids() {
+        let path = temp_board_path("high_bit_peer_ids");
+        cleanup_sqlite_files(&path);
+
+        let mut state = CanvasState::new();
+        // High bit (bit 31) set -> shifted left 32 bits exceeds i64::MAX
+        state.set_peer_id_prefix(0xABCD_EF01);
+
+        state.begin_stroke_colored(3.0, StrokeColor::RED, WorldPoint::new(1.0, 2.0), 0.7);
+        state.append_point(WorldPoint::new(10.0, 20.0), 0.8);
+        let stroke = state.end_stroke_returning().expect("stroke expected");
+        assert!(stroke.id > i64::MAX as u64);
+
+        let asset_id = state.add_media_asset("image/png".to_string(), vec![1, 2, 3, 4]);
+        assert!(asset_id > i64::MAX as u64);
+        let item_ids = state.add_media_items_with_undo(vec![(
+            asset_id,
+            MediaKind::Image,
+            5.0,
+            6.0,
+            100.0,
+            80.0,
+        )]);
+        assert_eq!(item_ids.len(), 1);
+        assert!(item_ids[0] > i64::MAX as u64);
+
+        save_board(&path, &state).expect("save_board with high-bit peer IDs should succeed");
+        let loaded = load_board(&path).expect("load_board with high-bit peer IDs should succeed");
+
+        assert_eq!(loaded.stroke_count(), 1);
+        assert!(loaded.stroke_by_id(stroke.id).is_some());
+        assert_eq!(loaded.media_assets().len(), 1);
+        assert_eq!(loaded.media_assets()[0].id, asset_id);
+        assert_eq!(loaded.media_items().len(), 1);
+        assert_eq!(loaded.media_items()[0].id, item_ids[0]);
+        assert_eq!(loaded.media_items()[0].asset_id, asset_id);
 
         cleanup_sqlite_files(&path);
     }
