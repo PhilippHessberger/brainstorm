@@ -155,6 +155,275 @@ fn draw_hexagon_path(cr: &gtk4::cairo::Context, w: f64, h: f64, vertical: bool) 
     cr.close_path();
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustomVectorIcon {
+    Globe,
+    OpenFolder,
+    FloppyDisk,
+    Bug,
+    ColorTheme,
+    FullscreenEnter,
+    FullscreenExit,
+    Trash,
+    EyeClosed,
+}
+
+fn draw_custom_vector_icon(
+    cr: &gtk4::cairo::Context,
+    icon: CustomVectorIcon,
+    cx: f64,
+    cy: f64,
+    fg: [f32; 3],
+) {
+    let _ = cr.save();
+    cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 1.0);
+    cr.set_line_cap(gtk4::cairo::LineCap::Round);
+    cr.set_line_join(gtk4::cairo::LineJoin::Round);
+
+    match icon {
+        CustomVectorIcon::Globe => {
+            cr.set_line_width(1.4);
+            let r = 7.5;
+
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+
+            cr.move_to(cx - r, cy);
+            cr.line_to(cx + r, cy);
+            let dy = r * 0.5;
+            let dx = (r * r - dy * dy).sqrt();
+            cr.move_to(cx - dx, cy - dy);
+            cr.line_to(cx + dx, cy - dy);
+            cr.move_to(cx - dx, cy + dy);
+            cr.line_to(cx + dx, cy + dy);
+            let _ = cr.stroke();
+
+            let _ = cr.save();
+            cr.translate(cx, cy);
+            cr.scale(0.48, 1.0);
+            cr.arc(0.0, 0.0, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.restore();
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::OpenFolder => {
+            cr.set_line_width(1.4);
+            // Back folder body with top-left tab
+            cr.move_to(cx - 7.0, cy + 6.0);
+            cr.line_to(cx - 7.0, cy - 6.0);
+            cr.line_to(cx - 2.0, cy - 6.0);
+            cr.line_to(cx - 0.3, cy - 4.0);
+            cr.line_to(cx + 5.5, cy - 4.0);
+            cr.line_to(cx + 5.5, cy - 0.8);
+            let _ = cr.stroke();
+
+            // Angled front flap
+            cr.move_to(cx - 7.0, cy + 6.0);
+            cr.line_to(cx - 4.5, cy - 0.8);
+            cr.line_to(cx + 7.5, cy - 0.8);
+            cr.line_to(cx + 5.0, cy + 6.0);
+            cr.close_path();
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::FloppyDisk => {
+            cr.set_line_width(1.4);
+            // Outer 14x14 body with cut top-right corner
+            cr.move_to(cx - 7.0, cy - 7.0);
+            cr.line_to(cx + 4.0, cy - 7.0);
+            cr.line_to(cx + 7.0, cy - 4.0);
+            cr.line_to(cx + 7.0, cy + 7.0);
+            cr.line_to(cx - 7.0, cy + 7.0);
+            cr.close_path();
+            let _ = cr.stroke();
+
+            // Top metal shutter rect + small vertical slot
+            cr.rectangle(cx - 4.0, cy - 7.0, 7.0, 5.0);
+            let _ = cr.stroke();
+            cr.move_to(cx + 0.8, cy - 5.5);
+            cr.line_to(cx + 0.8, cy - 3.3);
+            let _ = cr.stroke();
+
+            // Bottom label rect
+            cr.rectangle(cx - 4.2, cy + 1.0, 8.4, 6.0);
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::Bug => {
+            cr.set_line_width(1.4);
+            // Oval body
+            let _ = cr.save();
+            cr.translate(cx, cy + 1.2);
+            cr.scale(4.2, 5.2);
+            cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.restore();
+            let _ = cr.stroke();
+
+            // Vertical center split line
+            cr.move_to(cx, cy - 4.0);
+            cr.line_to(cx, cy + 6.4);
+            let _ = cr.stroke();
+
+            // Small semicircular head on top
+            cr.arc(
+                cx,
+                cy - 4.0,
+                2.5,
+                std::f64::consts::PI,
+                std::f64::consts::TAU,
+            );
+            let _ = cr.stroke();
+
+            // 2 short antennae
+            cr.move_to(cx - 1.5, cy - 6.0);
+            cr.line_to(cx - 3.6, cy - 7.8);
+            cr.move_to(cx + 1.5, cy - 6.0);
+            cr.line_to(cx + 3.6, cy - 7.8);
+            let _ = cr.stroke();
+
+            // 3 short legs on left and 3 on right
+            cr.move_to(cx - 3.7, cy - 1.6);
+            cr.line_to(cx - 7.0, cy - 3.2);
+            cr.move_to(cx + 3.7, cy - 1.6);
+            cr.line_to(cx + 7.0, cy - 3.2);
+
+            cr.move_to(cx - 4.2, cy + 1.2);
+            cr.line_to(cx - 7.5, cy + 1.2);
+            cr.move_to(cx + 4.2, cy + 1.2);
+            cr.line_to(cx + 7.5, cy + 1.2);
+
+            cr.move_to(cx - 3.6, cy + 4.0);
+            cr.line_to(cx - 7.0, cy + 5.8);
+            cr.move_to(cx + 3.6, cy + 4.0);
+            cr.line_to(cx + 7.0, cy + 5.8);
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::ColorTheme => {
+            let r = 3.6;
+            cr.set_line_width(1.3);
+
+            // Top circle: hollow outline
+            cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 1.0);
+            cr.arc(cx, cy - 3.2, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+
+            // Bottom-left circle: semi-transparent fill + outline
+            cr.arc(cx - 3.6, cy + 2.8, r, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 0.45);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 1.0);
+            let _ = cr.stroke();
+
+            // Bottom-right circle: solid filled circle
+            cr.arc(cx + 3.6, cy + 2.8, r, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 1.0);
+            let _ = cr.fill();
+        }
+        CustomVectorIcon::FullscreenEnter => {
+            cr.set_line_width(1.5);
+            // 4 corner brackets pointing outward
+            cr.move_to(cx - 6.5, cy - 2.7);
+            cr.line_to(cx - 6.5, cy - 6.5);
+            cr.line_to(cx - 2.7, cy - 6.5);
+
+            cr.move_to(cx + 2.7, cy - 6.5);
+            cr.line_to(cx + 6.5, cy - 6.5);
+            cr.line_to(cx + 6.5, cy - 2.7);
+
+            cr.move_to(cx - 6.5, cy + 2.7);
+            cr.line_to(cx - 6.5, cy + 6.5);
+            cr.line_to(cx - 2.7, cy + 6.5);
+
+            cr.move_to(cx + 2.7, cy + 6.5);
+            cr.line_to(cx + 6.5, cy + 6.5);
+            cr.line_to(cx + 6.5, cy + 2.7);
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::FullscreenExit => {
+            cr.set_line_width(1.5);
+            // 4 corner brackets pointing inward
+            cr.move_to(cx - 6.2, cy - 2.4);
+            cr.line_to(cx - 2.4, cy - 2.4);
+            cr.line_to(cx - 2.4, cy - 6.2);
+
+            cr.move_to(cx + 6.2, cy - 2.4);
+            cr.line_to(cx + 2.4, cy - 2.4);
+            cr.line_to(cx + 2.4, cy - 6.2);
+
+            cr.move_to(cx - 6.2, cy + 2.4);
+            cr.line_to(cx - 2.4, cy + 2.4);
+            cr.line_to(cx - 2.4, cy + 6.2);
+
+            cr.move_to(cx + 6.2, cy + 2.4);
+            cr.line_to(cx + 2.4, cy + 2.4);
+            cr.line_to(cx + 2.4, cy + 6.2);
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::Trash => {
+            cr.set_line_width(1.4);
+            // Small top handle
+            cr.move_to(cx - 2.2, cy - 5.0);
+            cr.line_to(cx - 2.2, cy - 6.8);
+            cr.line_to(cx + 2.2, cy - 6.8);
+            cr.line_to(cx + 2.2, cy - 5.0);
+            let _ = cr.stroke();
+
+            // Top lid line
+            cr.move_to(cx - 6.5, cy - 5.0);
+            cr.line_to(cx + 6.5, cy - 5.0);
+            let _ = cr.stroke();
+
+            // Slightly tapered bin body
+            cr.move_to(cx - 5.2, cy - 5.0);
+            cr.line_to(cx - 4.2, cy + 6.5);
+            cr.line_to(cx + 4.2, cy + 6.5);
+            cr.line_to(cx + 5.2, cy - 5.0);
+            let _ = cr.stroke();
+
+            // 2 vertical inner lines
+            cr.move_to(cx - 1.7, cy - 2.4);
+            cr.line_to(cx - 1.4, cy + 4.0);
+            cr.move_to(cx + 1.7, cy - 2.4);
+            cr.line_to(cx + 1.4, cy + 4.0);
+            let _ = cr.stroke();
+        }
+        CustomVectorIcon::EyeClosed => {
+            cr.set_line_width(1.4);
+            // Almond eye shape
+            cr.move_to(cx - 7.5, cy);
+            cr.curve_to(cx - 3.5, cy - 5.8, cx + 3.5, cy - 5.8, cx + 7.5, cy);
+            cr.curve_to(cx + 3.5, cy + 5.8, cx - 3.5, cy + 5.8, cx - 7.5, cy);
+            cr.close_path();
+            let _ = cr.stroke();
+
+            // Small center pupil circle
+            cr.arc(cx, cy, 2.2, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+
+            // Crisp diagonal slash from bottom-left to top-right
+            cr.move_to(cx - 6.5, cy + 5.5);
+            cr.line_to(cx + 6.5, cy - 5.5);
+            let _ = cr.stroke();
+        }
+    }
+
+    let _ = cr.restore();
+}
+
+fn item_vector_icon(item: ToolItemId, fullscreen: bool) -> Option<CustomVectorIcon> {
+    match item {
+        ToolItemId::Network => Some(CustomVectorIcon::Globe),
+        ToolItemId::Open => Some(CustomVectorIcon::OpenFolder),
+        ToolItemId::Save => Some(CustomVectorIcon::FloppyDisk),
+        ToolItemId::Debug => Some(CustomVectorIcon::Bug),
+        ToolItemId::Theme => Some(CustomVectorIcon::ColorTheme),
+        ToolItemId::Fullscreen => Some(if fullscreen {
+            CustomVectorIcon::FullscreenExit
+        } else {
+            CustomVectorIcon::FullscreenEnter
+        }),
+        ToolItemId::Clear => Some(CustomVectorIcon::Trash),
+        _ => None,
+    }
+}
+
 enum HexForeground {
     None,
     Icon(String),
@@ -170,7 +439,7 @@ struct HexTileStyle {
     is_active: bool,
     is_ghost: bool,
     live_active: Option<Rc<Cell<bool>>>,
-    draw_globe: bool,
+    vector_icon: Option<CustomVectorIcon>,
 }
 
 fn build_hex_tile(
@@ -243,33 +512,8 @@ fn build_hex_tile(
                 }
                 let _ = cr.stroke();
 
-                if style.draw_globe {
-                    let fg = theme.ui_fg;
-                    cr.set_source_rgba(fg[0] as f64, fg[1] as f64, fg[2] as f64, 1.0);
-                    cr.set_line_width(1.4);
-                    let cx = wf * 0.5;
-                    let cy = hf * 0.5;
-                    let r = 7.5;
-
-                    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-                    let _ = cr.stroke();
-
-                    cr.move_to(cx - r, cy);
-                    cr.line_to(cx + r, cy);
-                    let dy = r * 0.5;
-                    let dx = (r * r - dy * dy).sqrt();
-                    cr.move_to(cx - dx, cy - dy);
-                    cr.line_to(cx + dx, cy - dy);
-                    cr.move_to(cx - dx, cy + dy);
-                    cr.line_to(cx + dx, cy + dy);
-                    let _ = cr.stroke();
-
-                    let _ = cr.save();
-                    cr.translate(cx, cy);
-                    cr.scale(0.48, 1.0);
-                    cr.arc(0.0, 0.0, r, 0.0, std::f64::consts::TAU);
-                    let _ = cr.restore();
-                    let _ = cr.stroke();
+                if let Some(icon) = style.vector_icon {
+                    draw_custom_vector_icon(cr, icon, wf * 0.5, hf * 0.5, theme.ui_fg);
                 }
             }
         });
@@ -348,7 +592,6 @@ fn item_tooltip(item: ToolItemId) -> String {
         ToolItemId::Clear => "Alles löschen (mit Bestätigung)".to_string(),
         ToolItemId::Open => "Board öffnen (Strg+O)".to_string(),
         ToolItemId::Save => "Speichern (Strg+S) · Strg+Shift+S für Speichern unter".to_string(),
-        ToolItemId::Insert => "PDF oder Bild einfügen (Strg+I)".to_string(),
         ToolItemId::Theme => "Farbschema & Hintergrund anpassen".to_string(),
         ToolItemId::Fullscreen => "Vollbild umschalten (F11)".to_string(),
         ToolItemId::Debug => "Debug-Ansicht & LOD-Parameter ein-/ausblenden".to_string(),
@@ -356,11 +599,7 @@ fn item_tooltip(item: ToolItemId) -> String {
     }
 }
 
-fn item_foreground(
-    item: ToolItemId,
-    is_fullscreen: bool,
-    menu_popover: Option<Popover>,
-) -> HexForeground {
+fn item_foreground(item: ToolItemId, menu_popover: Option<Popover>) -> HexForeground {
     match item {
         ToolItemId::Pen => HexForeground::Icon("document-edit-symbolic".to_string()),
         ToolItemId::Eraser => HexForeground::Icon("edit-clear-symbolic".to_string()),
@@ -372,24 +611,7 @@ fn item_foreground(
         ToolItemId::Undo => HexForeground::Icon("edit-undo-symbolic".to_string()),
         ToolItemId::Redo => HexForeground::Icon("edit-redo-symbolic".to_string()),
         ToolItemId::ResetView => HexForeground::Icon("view-restore-symbolic".to_string()),
-        ToolItemId::Clear => HexForeground::Icon("user-trash-symbolic".to_string()),
-        ToolItemId::Open => HexForeground::Icon("document-open-symbolic".to_string()),
-        ToolItemId::Save => HexForeground::Icon("document-save-symbolic".to_string()),
-        ToolItemId::Insert => HexForeground::Icon("insert-image-symbolic".to_string()),
-        ToolItemId::Theme => HexForeground::Menu {
-            icon_name: Some("preferences-color-symbolic".to_string()),
-            popover: menu_popover,
-        },
-        ToolItemId::Fullscreen => HexForeground::Icon(
-            if is_fullscreen {
-                "view-restore-symbolic"
-            } else {
-                "view-fullscreen-symbolic"
-            }
-            .to_string(),
-        ),
-        ToolItemId::Debug => HexForeground::Icon("utilities-system-monitor-symbolic".to_string()),
-        ToolItemId::Network => HexForeground::Menu {
+        ToolItemId::Theme | ToolItemId::Network => HexForeground::Menu {
             icon_name: None,
             popover: menu_popover,
         },
@@ -1063,13 +1285,26 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let is_fullscreen = Rc::new(Cell::new(false));
     let current_undo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
     let current_redo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
-    let current_fullscreen_icon: Rc<RefCell<Option<gtk4::Image>>> = Rc::new(RefCell::new(None));
     let current_net_menu_btn: Rc<RefCell<Option<MenuButton>>> = Rc::new(RefCell::new(None));
+
+    type RebuildCallback = Rc<dyn Fn()>;
+    let rebuild_toolbars_cell: Rc<RefCell<Option<RebuildCallback>>> = Rc::new(RefCell::new(None));
+    let schedule_rebuild: Rc<dyn Fn()> = {
+        let rebuild_toolbars_cell = Rc::clone(&rebuild_toolbars_cell);
+        Rc::new(move || {
+            let cell = Rc::clone(&rebuild_toolbars_cell);
+            glib::idle_add_local_once(move || {
+                if let Some(ref f) = *cell.borrow() {
+                    f();
+                }
+            });
+        })
+    };
 
     let toggle_fullscreen = {
         let window = window.clone();
         let is_fullscreen = Rc::clone(&is_fullscreen);
-        let current_fullscreen_icon = Rc::clone(&current_fullscreen_icon);
+        let schedule_rebuild = Rc::clone(&schedule_rebuild);
         Rc::new(move || {
             let next = !is_fullscreen.get();
             is_fullscreen.set(next);
@@ -1078,13 +1313,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             } else {
                 window.unfullscreen();
             }
-            if let Some(ref img) = *current_fullscreen_icon.borrow() {
-                img.set_icon_name(Some(if next {
-                    "view-restore-symbolic"
-                } else {
-                    "view-fullscreen-symbolic"
-                }));
-            }
+            schedule_rebuild();
         })
     };
 
@@ -1940,20 +2169,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    type RebuildCallback = Rc<dyn Fn()>;
-    let rebuild_toolbars_cell: Rc<RefCell<Option<RebuildCallback>>> = Rc::new(RefCell::new(None));
-    let schedule_rebuild: Rc<dyn Fn()> = {
-        let rebuild_toolbars_cell = Rc::clone(&rebuild_toolbars_cell);
-        Rc::new(move || {
-            let cell = Rc::clone(&rebuild_toolbars_cell);
-            glib::idle_add_local_once(move || {
-                if let Some(ref f) = *cell.borrow() {
-                    f();
-                }
-            });
-        })
-    };
-
     let clear_local_board_for_session: Rc<dyn Fn()> = {
         let canvas_state = Rc::clone(&canvas_state);
         let clear_all_textures = Rc::clone(&clear_all_textures);
@@ -2745,14 +2960,12 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let toggle_fullscreen = Rc::clone(&toggle_fullscreen);
         let current_undo_tile = Rc::clone(&current_undo_tile);
         let current_redo_tile = Rc::clone(&current_redo_tile);
-        let current_fullscreen_icon = Rc::clone(&current_fullscreen_icon);
         let perform_undo = Rc::clone(&perform_undo);
         let perform_redo = Rc::clone(&perform_redo);
         let perform_reset_view = Rc::clone(&perform_reset_view);
         let perform_clear = Rc::clone(&perform_clear);
         let perform_open = Rc::clone(&perform_open);
         let perform_save = Rc::clone(&perform_save);
-        let perform_insert = Rc::clone(&perform_insert);
         let build_theme_popover = Rc::clone(&build_theme_popover);
         let net_popover = net_popover.clone();
         let current_net_menu_btn = Rc::clone(&current_net_menu_btn);
@@ -2770,7 +2983,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
             active_hex_drawing_areas.borrow_mut().clear();
             *current_undo_tile.borrow_mut() = None;
             *current_redo_tile.borrow_mut() = None;
-            *current_fullscreen_icon.borrow_mut() = None;
 
             let editing = toolbar_edit_mode.get();
             let layout_snapshot = toolbar_layout.borrow().clone();
@@ -2816,7 +3028,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         is_active: false,
                         is_ghost: false,
                         live_active: None,
-                        draw_globe: false,
+                        vector_icon: None,
                     },
                     HexForeground::Label("⋮⋮".to_string()),
                     Some("Ziehen zum Verschieben · Doppelklick: Ausrichtung · Rechtsklick: Edit-Modus"),
@@ -3003,7 +3215,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     } else {
                         None
                     };
-                    let foreground = item_foreground(item, is_fullscreen.get(), menu_popover);
+                    let foreground = item_foreground(item, menu_popover);
                     let live_active = if item == ToolItemId::Network {
                         Some(Rc::clone(&net_connected_state))
                     } else {
@@ -3011,14 +3223,14 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     };
 
                     let tip = item_tooltip(item);
-                    let (tile, img_opt, menu_btn_opt) = build_hex_tile(
+                    let (tile, _, menu_btn_opt) = build_hex_tile(
                         tb.vertical,
                         HexTileStyle {
                             color_fill,
                             is_active,
                             is_ghost: false,
                             live_active,
-                            draw_globe: item == ToolItemId::Network,
+                            vector_icon: item_vector_icon(item, is_fullscreen.get()),
                         },
                         foreground,
                         Some(&tip),
@@ -3038,9 +3250,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             tile.set_sensitive(enabled);
                             tile.set_opacity(if enabled { 1.0 } else { 0.35 });
                             *current_redo_tile.borrow_mut() = Some(tile.clone().upcast());
-                        }
-                        ToolItemId::Fullscreen => {
-                            *current_fullscreen_icon.borrow_mut() = img_opt;
                         }
                         ToolItemId::Network if !editing => {
                             *current_net_menu_btn.borrow_mut() = menu_btn_opt;
@@ -3095,7 +3304,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         let perform_clear = Rc::clone(&perform_clear);
                         let perform_open = Rc::clone(&perform_open);
                         let perform_save = Rc::clone(&perform_save);
-                        let perform_insert = Rc::clone(&perform_insert);
                         let debug_panel = debug_panel.clone();
                         let tb_id = tb.id;
 
@@ -3213,7 +3421,6 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                                 ToolItemId::Clear => perform_clear(),
                                 ToolItemId::Open => perform_open(),
                                 ToolItemId::Save => perform_save(),
-                                ToolItemId::Insert => perform_insert(),
                                 ToolItemId::Fullscreen => toggle_fullscreen(),
                                 ToolItemId::Debug => {
                                     debug_panel.set_visible(!debug_panel.is_visible());
@@ -3239,7 +3446,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             is_active: false,
                             is_ghost: true,
                             live_active: None,
-                            draw_globe: false,
+                            vector_icon: None,
                         },
                         HexForeground::None,
                         Some("Tile hier ablegen"),
@@ -3285,7 +3492,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         is_active: false,
                         is_ghost: false,
                         live_active: None,
-                        draw_globe: false,
+                        vector_icon: None,
                     },
                     HexForeground::Icon("list-add-symbolic".to_string()),
                     Some("Tile hierher ziehen für eine neue Toolbar"),
@@ -3314,9 +3521,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         is_active: false,
                         is_ghost: false,
                         live_active: None,
-                        draw_globe: false,
+                        vector_icon: Some(CustomVectorIcon::EyeClosed),
                     },
-                    HexForeground::Icon("view-conceal-symbolic".to_string()),
+                    HexForeground::None,
                     Some("Tile hierher ziehen zum Verstecken"),
                     &theme_config,
                     &active_hex_drawing_areas,
@@ -3341,7 +3548,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         is_active: false,
                         is_ghost: false,
                         live_active: None,
-                        draw_globe: false,
+                        vector_icon: None,
                     },
                     HexForeground::Icon("edit-undo-symbolic".to_string()),
                     Some("Standard-Toolbar-Layout wiederherstellen"),
@@ -3367,7 +3574,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         is_active: false,
                         is_ghost: false,
                         live_active: None,
-                        draw_globe: false,
+                        vector_icon: None,
                     },
                     HexForeground::Icon("object-select-symbolic".to_string()),
                     Some("Toolbar-Edit-Modus beenden (Esc)"),
@@ -3389,7 +3596,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 let hidden_count = layout_snapshot.hidden_items.len();
                 for (idx, &hidden_item) in layout_snapshot.hidden_items.iter().enumerate() {
                     let color_fill = hidden_item.stroke_color();
-                    let foreground = item_foreground(hidden_item, is_fullscreen.get(), None);
+                    let foreground = item_foreground(hidden_item, None);
                     let (hidden_tile, _, _) = build_hex_tile(
                         false,
                         HexTileStyle {
@@ -3397,7 +3604,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             is_active: false,
                             is_ghost: false,
                             live_active: None,
-                            draw_globe: hidden_item == ToolItemId::Network,
+                            vector_icon: item_vector_icon(hidden_item, is_fullscreen.get()),
                         },
                         foreground,
                         Some("Ziehen, um diese Tile wieder in eine Toolbar zu legen"),
@@ -3428,10 +3635,10 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                 // Always show blue dashed ghost drop slots in row 1 so users can dock tiles to hide them
                 let total_row1_slots = (hidden_count + 1).max(3);
                 for slot_idx in hidden_count..total_row1_slots {
-                    let fg = if hidden_count == 0 && slot_idx == 0 {
-                        HexForeground::Icon("view-conceal-symbolic".to_string())
+                    let slot_icon = if hidden_count == 0 && slot_idx == 0 {
+                        Some(CustomVectorIcon::EyeClosed)
                     } else {
-                        HexForeground::None
+                        None
                     };
                     let (ghost_tile, _, _) = build_hex_tile(
                         false,
@@ -3440,9 +3647,9 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                             is_active: false,
                             is_ghost: true,
                             live_active: None,
-                            draw_globe: false,
+                            vector_icon: slot_icon,
                         },
-                        fg,
+                        HexForeground::None,
                         Some("Tile hierher ziehen zum Verstecken"),
                         &theme_config,
                         &active_hex_drawing_areas,
@@ -4247,6 +4454,38 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         });
     }
     gl_area.add_controller(drop_target);
+
+    // Drag & Drop onto empty canvas in Edit Mode deletes color tiles
+    let tile_delete_drop_target =
+        gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    {
+        let toolbar_edit_mode = Rc::clone(&toolbar_edit_mode);
+        let toolbar_layout = Rc::clone(&toolbar_layout);
+        let schedule_rebuild = Rc::clone(&schedule_rebuild);
+        let status_label = status_label.clone();
+        tile_delete_drop_target.connect_drop(move |_target, value, _x, _y| {
+            if !toolbar_edit_mode.get() {
+                return false;
+            }
+            let Ok(src_token) = value.get::<String>() else {
+                return false;
+            };
+            let Some(src_item) = ToolItemId::from_token(&src_token) else {
+                return false;
+            };
+            if src_item.stroke_color().is_none() {
+                return false;
+            }
+            if toolbar_layout.borrow_mut().delete_color_item(src_item) {
+                toolbar_layout.borrow().save();
+                schedule_rebuild();
+                status_label.set_text("Farbe entfernt");
+                return true;
+            }
+            false
+        });
+    }
+    gl_area.add_controller(tile_delete_drop_target);
 
     // Scroll Pan & Zoom (EventControllerScroll: Touchpad 2-Finger-Scroll vs. Ctrl/Wheel Zoom)
     let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);

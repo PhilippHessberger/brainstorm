@@ -29,7 +29,6 @@ pub enum ToolItemId {
     Clear,
     Open,
     Save,
-    Insert,
     Theme,
     Fullscreen,
     Debug,
@@ -60,7 +59,6 @@ impl ToolItemId {
             Self::Clear => "Clear".to_string(),
             Self::Open => "Open".to_string(),
             Self::Save => "Save".to_string(),
-            Self::Insert => "Insert".to_string(),
             Self::Theme => "Theme".to_string(),
             Self::Fullscreen => "Fullscreen".to_string(),
             Self::Debug => "Debug".to_string(),
@@ -101,7 +99,6 @@ impl ToolItemId {
             "Clear" => Some(Self::Clear),
             "Open" => Some(Self::Open),
             "Save" => Some(Self::Save),
-            "Insert" => Some(Self::Insert),
             "Theme" => Some(Self::Theme),
             "Fullscreen" => Some(Self::Fullscreen),
             "Debug" => Some(Self::Debug),
@@ -248,7 +245,6 @@ impl Default for ToolbarLayout {
             &[
                 ToolItemId::Open,
                 ToolItemId::Save,
-                ToolItemId::Insert,
                 ToolItemId::Theme,
                 ToolItemId::Fullscreen,
                 ToolItemId::Debug,
@@ -520,6 +516,30 @@ impl ToolbarLayout {
         if !self.hidden_items.contains(&item) {
             self.hidden_items.push(item);
         }
+    }
+
+    pub fn delete_color_item(&mut self, item: ToolItemId) -> bool {
+        if item.stroke_color().is_none() {
+            return false;
+        }
+        let mut removed = false;
+        for tb in &mut self.toolbars {
+            let before = tb.cells.len();
+            tb.cells.retain(|c| c.item != item);
+            if tb.cells.len() != before {
+                removed = true;
+            }
+        }
+        let hidden_before = self.hidden_items.len();
+        self.hidden_items.retain(|&i| i != item);
+        if self.hidden_items.len() != hidden_before {
+            removed = true;
+        }
+        self.toolbars.retain(|tb| !tb.cells.is_empty());
+        for tb in &mut self.toolbars {
+            Self::normalize_toolbar(tb);
+        }
+        removed
     }
 
     pub fn split_item_to_new_toolbar(&mut self, item: ToolItemId, x: i32, y: i32) -> u64 {
@@ -1143,11 +1163,12 @@ mod tests {
     fn network_item_token_and_migration_into_last_toolbar() {
         assert_eq!(ToolItemId::Network.as_token(), "Network");
         assert_eq!(ToolItemId::from_token("Network"), Some(ToolItemId::Network));
+        assert_eq!(ToolItemId::from_token("Insert"), None);
 
         let def = ToolbarLayout::default();
         assert_eq!(
             find_item(&def.toolbars[1], ToolItemId::Network),
-            Some(HexCoord::new(6, 0))
+            Some(HexCoord::new(5, 0))
         );
 
         let old_conf = "\
@@ -1155,6 +1176,7 @@ v3;16;12;h;0:0:Pen,1:0:Eraser
 v3;460;12;h;0:0:Open,1:0:Save,2:0:Insert,3:0:Theme,4:0:Fullscreen,5:0:Debug
 ";
         let mut layout = ToolbarLayout::from_conf_str(old_conf);
+        assert_eq!(layout.toolbars[1].cells.len(), 5);
         assert_eq!(find_item(&layout.toolbars[1], ToolItemId::Network), None);
         layout.ensure_item_in_last_toolbar(ToolItemId::Network);
         assert_eq!(
@@ -1174,5 +1196,40 @@ v3hidden;Network
             None
         );
         assert_eq!(hidden_layout.hidden_items, vec![ToolItemId::Network]);
+    }
+
+    #[test]
+    fn delete_color_item_removes_color_and_rejects_non_color() {
+        let mut layout = ToolbarLayout::default();
+        let snapshot_before = layout.clone();
+
+        // Non-color tiles must be rejected without modifying the layout
+        assert!(!layout.delete_color_item(ToolItemId::Pen));
+        assert!(!layout.delete_color_item(ToolItemId::ColorAdd));
+        assert_eq!(layout, snapshot_before);
+
+        // Custom color in toolbar is removed
+        let custom = layout.add_custom_color(0x33aa77, 1);
+        assert!(find_item(&layout.toolbars[0], custom).is_some());
+        assert!(layout.delete_color_item(custom));
+        assert_eq!(find_item(&layout.toolbars[0], custom), None);
+        assert!(!layout.delete_color_item(custom));
+
+        // Preset Color* tile in toolbar is removed
+        assert!(find_item(&layout.toolbars[0], ToolItemId::ColorRed).is_some());
+        assert!(layout.delete_color_item(ToolItemId::ColorRed));
+        assert_eq!(find_item(&layout.toolbars[0], ToolItemId::ColorRed), None);
+
+        // Hidden color tile is also removed from hidden_items
+        layout.hide_item(ToolItemId::ColorBlue);
+        assert!(layout.hidden_items.contains(&ToolItemId::ColorBlue));
+        assert!(layout.delete_color_item(ToolItemId::ColorBlue));
+        assert!(!layout.hidden_items.contains(&ToolItemId::ColorBlue));
+
+        // Deleting sole color tile in a split toolbar removes the empty toolbar
+        let split_id = layout.split_item_to_new_toolbar(ToolItemId::ColorGreen, 300, 200);
+        assert!(layout.toolbars.iter().any(|tb| tb.id == split_id));
+        assert!(layout.delete_color_item(ToolItemId::ColorGreen));
+        assert!(!layout.toolbars.iter().any(|tb| tb.id == split_id));
     }
 }
