@@ -17,8 +17,8 @@ use gtk4::prelude::*;
 use gtk4::{
     gdk, gio, glib, Application, ApplicationWindow, Button, CheckButton, CssProvider, Entry,
     EventControllerKey, EventControllerMotion, EventControllerScroll, EventControllerScrollFlags,
-    Frame, GLArea, GestureClick, GestureDrag, GestureStylus, GestureZoom, HeaderBar, Label,
-    MenuButton, Orientation, Overlay, Popover, Separator, SpinButton,
+    Frame, GLArea, GestureClick, GestureDrag, GestureStylus, GestureZoom, Label, MenuButton,
+    Orientation, Overlay, Popover, Separator, SpinButton,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -1406,9 +1406,14 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         })
     };
 
-    let header_bar = HeaderBar::new();
-    header_bar.add_css_class("brainstorm-header");
-    window.set_titlebar(Some(&header_bar));
+    // On Linux/Wayland we use a slim custom HeaderBar; on Windows we keep the native Win32
+    // titlebar (SSD) so Windows Aero Snap, Snap Assist, and Win+Arrow snapping work natively.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let header_bar = gtk4::HeaderBar::new();
+        header_bar.add_css_class("brainstorm-header");
+        window.set_titlebar(Some(&header_bar));
+    }
 
     // Root layout: main_box (canvas overlay + debug panel) above compact status bar
     let root_box = gtk4::Box::new(Orientation::Vertical, 0);
