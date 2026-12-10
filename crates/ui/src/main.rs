@@ -414,46 +414,201 @@ where
     tile.add_controller(click);
 }
 
-fn attach_tile_drag_source(widget: &gtk4::Widget, item: ToolItemId, w: i32, h: i32) {
-    let drag_source = gtk4::DragSource::new();
-    drag_source.set_actions(gdk::DragAction::MOVE);
-    drag_source.set_content(Some(&gdk::ContentProvider::for_value(
-        &item.as_token().to_value(),
-    )));
-    drag_source.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    {
-        let w_for_icon = widget.clone();
-        drag_source.connect_drag_begin(move |source, _drag| {
-            w_for_icon.add_css_class("hex-tile-dragging");
-            let paintable = gtk4::WidgetPaintable::new(Some(&w_for_icon));
-            source.set_icon(Some(&paintable), w / 2, h / 2);
-        });
-    }
-    {
-        let w_for_end = widget.clone();
-        drag_source.connect_drag_end(move |_source, _drag, _delete_data| {
-            w_for_end.remove_css_class("hex-tile-dragging");
-        });
-    }
-    widget.add_controller(drag_source);
+type TileDropCallback = Rc<dyn Fn(ToolItemId)>;
+
+struct TileDropZone {
+    widget: gtk4::Widget,
+    on_drop: TileDropCallback,
 }
 
-fn attach_tile_drop_target<F>(widget: &gtk4::Widget, on_drop: F)
+struct ActiveTileDrag {
+    item: ToolItemId,
+    source_widget: gtk4::Widget,
+    preview: gtk4::Widget,
+    grab_offset_x: f64,
+    grab_offset_y: f64,
+}
+
+#[derive(Clone)]
+struct TileDragContext {
+    overlay: Overlay,
+    drop_zones: Rc<RefCell<Vec<TileDropZone>>>,
+    active_drag: Rc<RefCell<Option<ActiveTileDrag>>>,
+}
+
+impl TileDragContext {
+    fn new(overlay: Overlay) -> Self {
+        Self {
+            overlay,
+            drop_zones: Rc::new(RefCell::new(Vec::new())),
+            active_drag: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(drag) = self.active_drag.borrow_mut().take() {
+            self.overlay.remove_overlay(&drag.preview);
+            drag.source_widget.remove_css_class("hex-tile-dragging");
+            drag.source_widget.set_opacity(1.0);
+        }
+        self.drop_zones.borrow_mut().clear();
+    }
+}
+
+fn attach_tile_drag_source(
+    drag_ctx: &TileDragContext,
+    widget: &gtk4::Widget,
+    item: ToolItemId,
+    w: i32,
+    h: i32,
+) {
+    let drag = GestureDrag::new();
+    drag.set_button(1);
+    drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+    {
+        let drag_ctx = drag_ctx.clone();
+        let w_for_begin = widget.clone();
+        drag.connect_drag_begin(move |gesture, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+
+            if let Some(prev) = drag_ctx.active_drag.borrow_mut().take() {
+                drag_ctx.overlay.remove_overlay(&prev.preview);
+                prev.source_widget.remove_css_class("hex-tile-dragging");
+                prev.source_widget.set_opacity(1.0);
+            }
+
+            let paintable = gtk4::WidgetPaintable::new(Some(&w_for_begin));
+            let snapshot = paintable.current_image();
+            let preview = gtk4::Picture::for_paintable(&snapshot);
+            preview.set_can_shrink(false);
+            preview.set_size_request(w, h);
+            preview.set_can_target(false);
+            preview.set_halign(gtk4::Align::Start);
+            preview.set_valign(gtk4::Align::Start);
+            preview.set_opacity(0.88);
+
+            let origin_pt = gtk4::graphene::Point::new(0.0, 0.0);
+            if let Some(p) = w_for_begin.compute_point(&drag_ctx.overlay, &origin_pt) {
+                preview.set_margin_start(p.x().round() as i32);
+                preview.set_margin_top(p.y().round() as i32);
+            }
+
+            let preview_w: gtk4::Widget = preview.upcast();
+            drag_ctx.overlay.add_overlay(&preview_w);
+            w_for_begin.add_css_class("hex-tile-dragging");
+            w_for_begin.set_opacity(0.35);
+
+            *drag_ctx.active_drag.borrow_mut() = Some(ActiveTileDrag {
+                item,
+                source_widget: w_for_begin.clone(),
+                preview: preview_w,
+                grab_offset_x: x,
+                grab_offset_y: y,
+            });
+        });
+    }
+
+    {
+        let drag_ctx = drag_ctx.clone();
+        let w_for_update = widget.clone();
+        drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+            let Some((sx, sy)) = gesture.start_point() else {
+                return;
+            };
+            let active = drag_ctx.active_drag.borrow();
+            let Some(ref state) = *active else {
+                return;
+            };
+            let pt = gtk4::graphene::Point::new((sx + offset_x) as f32, (sy + offset_y) as f32);
+            if let Some(p) = w_for_update.compute_point(&drag_ctx.overlay, &pt) {
+                let max_x = (drag_ctx.overlay.width() - w).max(0);
+                let max_y = (drag_ctx.overlay.height() - h).max(0);
+                let nx = (p.x() as f64 - state.grab_offset_x).round() as i32;
+                let ny = (p.y() as f64 - state.grab_offset_y).round() as i32;
+                state.preview.set_margin_start(nx.clamp(0, max_x));
+                state.preview.set_margin_top(ny.clamp(0, max_y));
+            }
+        });
+    }
+
+    {
+        let drag_ctx = drag_ctx.clone();
+        let w_for_end = widget.clone();
+        drag.connect_drag_end(move |gesture, offset_x, offset_y| {
+            let Some(state) = drag_ctx.active_drag.borrow_mut().take() else {
+                return;
+            };
+            drag_ctx.overlay.remove_overlay(&state.preview);
+            state.source_widget.remove_css_class("hex-tile-dragging");
+            state.source_widget.set_opacity(1.0);
+
+            let Some((sx, sy)) = gesture.start_point() else {
+                return;
+            };
+            let pt = gtk4::graphene::Point::new((sx + offset_x) as f32, (sy + offset_y) as f32);
+            let Some(drop_pt) = w_for_end.compute_point(&drag_ctx.overlay, &pt) else {
+                return;
+            };
+            let dx = drop_pt.x();
+            let dy = drop_pt.y();
+
+            let mut best_match: Option<(f32, TileDropCallback)> = None;
+            {
+                let zones = drag_ctx.drop_zones.borrow();
+                for zone in zones.iter() {
+                    if zone.widget == state.source_widget {
+                        continue;
+                    }
+                    let Some(bounds) = zone.widget.compute_bounds(&drag_ctx.overlay) else {
+                        continue;
+                    };
+                    if dx >= bounds.x()
+                        && dx <= bounds.x() + bounds.width()
+                        && dy >= bounds.y()
+                        && dy <= bounds.y() + bounds.height()
+                    {
+                        let cx = bounds.x() + bounds.width() * 0.5;
+                        let cy = bounds.y() + bounds.height() * 0.5;
+                        let dist2 = (dx - cx) * (dx - cx) + (dy - cy) * (dy - cy);
+                        let is_closer = best_match
+                            .as_ref()
+                            .is_none_or(|(best_d, _)| dist2 < *best_d);
+                        if is_closer {
+                            best_match = Some((dist2, Rc::clone(&zone.on_drop)));
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, on_drop)) = best_match {
+                on_drop(state.item);
+            }
+        });
+    }
+
+    {
+        let drag_ctx = drag_ctx.clone();
+        drag.connect_cancel(move |_gesture, _seq| {
+            if let Some(state) = drag_ctx.active_drag.borrow_mut().take() {
+                drag_ctx.overlay.remove_overlay(&state.preview);
+                state.source_widget.remove_css_class("hex-tile-dragging");
+                state.source_widget.set_opacity(1.0);
+            }
+        });
+    }
+
+    widget.add_controller(drag);
+}
+
+fn attach_tile_drop_target<F>(drag_ctx: &TileDragContext, widget: &gtk4::Widget, on_drop: F)
 where
     F: Fn(ToolItemId) + 'static,
 {
-    let drop_target = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
-    drop_target.connect_drop(move |_target, value, _x, _y| {
-        let Ok(src_token) = value.get::<String>() else {
-            return false;
-        };
-        let Some(src_item) = ToolItemId::from_token(&src_token) else {
-            return false;
-        };
-        on_drop(src_item);
-        true
+    drag_ctx.drop_zones.borrow_mut().push(TileDropZone {
+        widget: widget.clone(),
+        on_drop: Rc::new(on_drop),
     });
-    widget.add_controller(drop_target);
 }
 
 struct GpuState {
@@ -1060,6 +1215,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         Rc::new(RefCell::new(Vec::new()));
     let active_hex_drawing_areas: Rc<RefCell<Vec<gtk4::DrawingArea>>> =
         Rc::new(RefCell::new(Vec::new()));
+    let tile_drag_ctx = TileDragContext::new(canvas_overlay.clone());
     let is_fullscreen = Rc::new(Cell::new(false));
     let current_undo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
     let current_redo_tile: Rc<RefCell<Option<gtk4::Widget>>> = Rc::new(RefCell::new(None));
@@ -2731,6 +2887,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let active_toolbar_widgets = Rc::clone(&active_toolbar_widgets);
         let active_toolbar_entries = Rc::clone(&active_toolbar_entries);
         let active_hex_drawing_areas = Rc::clone(&active_hex_drawing_areas);
+        let tile_drag_ctx = tile_drag_ctx.clone();
         let theme_config = Rc::clone(&theme_config);
         let schedule_rebuild = Rc::clone(&schedule_rebuild);
         let window = window.clone();
@@ -2760,6 +2917,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         let debug_panel = debug_panel.clone();
 
         Rc::new(move || {
+            tile_drag_ctx.clear();
             if let Some(old_btn) = current_net_menu_btn.borrow_mut().take() {
                 old_btn.set_popover(None::<&Popover>);
             }
@@ -3056,13 +3214,13 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         } else {
                             "hex-tile-wiggle-alt"
                         });
-                        attach_tile_drag_source(&tile_widget, item, tile_w, tile_h);
+                        attach_tile_drag_source(&tile_drag_ctx, &tile_widget, item, tile_w, tile_h);
 
                         let toolbar_layout = Rc::clone(&toolbar_layout);
                         let schedule_rebuild = Rc::clone(&schedule_rebuild);
                         let tb_id = tb.id;
                         let target_coord = cell.coord;
-                        attach_tile_drop_target(&tile_widget, move |src_item| {
+                        attach_tile_drop_target(&tile_drag_ctx, &tile_widget, move |src_item| {
                             toolbar_layout.borrow_mut().place_item_at(
                                 src_item,
                                 tb_id,
@@ -3250,7 +3408,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let tb_id = tb.id;
-                    attach_tile_drop_target(&ghost_widget, move |src_item| {
+                    attach_tile_drop_target(&tile_drag_ctx, &ghost_widget, move |src_item| {
                         toolbar_layout
                             .borrow_mut()
                             .place_item_at(src_item, tb_id, ghost_coord);
@@ -3296,7 +3454,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let tile_w: gtk4::Widget = new_tb_tile.clone().upcast();
-                    attach_tile_drop_target(&tile_w, move |src_item| {
+                    attach_tile_drop_target(&tile_drag_ctx, &tile_w, move |src_item| {
                         toolbar_layout
                             .borrow_mut()
                             .split_item_to_new_toolbar(src_item, 200, 140);
@@ -3325,7 +3483,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let tile_w: gtk4::Widget = hide_tile.clone().upcast();
-                    attach_tile_drop_target(&tile_w, move |src_item| {
+                    attach_tile_drop_target(&tile_drag_ctx, &tile_w, move |src_item| {
                         toolbar_layout.borrow_mut().hide_item(src_item);
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
@@ -3411,11 +3569,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                         "hex-tile-wiggle-alt"
                     });
                     let hidden_w: gtk4::Widget = hidden_tile.clone().upcast();
-                    attach_tile_drag_source(&hidden_w, hidden_item, HEX_W as i32, HEX_H as i32);
+                    attach_tile_drag_source(
+                        &tile_drag_ctx,
+                        &hidden_w,
+                        hidden_item,
+                        HEX_W as i32,
+                        HEX_H as i32,
+                    );
                     {
                         let toolbar_layout = Rc::clone(&toolbar_layout);
                         let schedule_rebuild = Rc::clone(&schedule_rebuild);
-                        attach_tile_drop_target(&hidden_w, move |src_item| {
+                        attach_tile_drop_target(&tile_drag_ctx, &hidden_w, move |src_item| {
                             toolbar_layout.borrow_mut().hide_item(src_item);
                             toolbar_layout.borrow().save();
                             schedule_rebuild();
@@ -3450,7 +3614,7 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
                     let toolbar_layout = Rc::clone(&toolbar_layout);
                     let schedule_rebuild = Rc::clone(&schedule_rebuild);
                     let ghost_w: gtk4::Widget = ghost_tile.clone().upcast();
-                    attach_tile_drop_target(&ghost_w, move |src_item| {
+                    attach_tile_drop_target(&tile_drag_ctx, &ghost_w, move |src_item| {
                         toolbar_layout.borrow_mut().hide_item(src_item);
                         toolbar_layout.borrow().save();
                         schedule_rebuild();
