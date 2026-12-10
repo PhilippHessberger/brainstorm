@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 0.1.0); defaults to Cargo.toml"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (.deb & .AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION}"
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev \
+            poppler-utils \
+            pkg-config \
+            dpkg-dev \
+            file \
+            squashfs-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run quality checks
+        run: ./scripts/check.sh
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package .deb
+        run: |
+          chmod +x scripts/package-deb.sh scripts/package-appimage.sh
+          ./scripts/package-deb.sh --skip-build --version "${{ steps.meta.outputs.version }}"
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+
+      - name: Package .AppImage
+        run: |
+          APPIMAGETOOL="$PWD/appimagetool-x86_64.AppImage" \
+            ./scripts/package-appimage.sh --skip-build --version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (.zip & setup .exe)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}".TrimStart('v')
+          } else {
+            $ver = (Get-Content Cargo.toml | Select-String '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved version: $ver"
+
+      - name: Setup MSYS2 UCRT64 (Rust, GTK4, Poppler)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-poppler
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests and build release binary
+        run: |
+          cargo test --workspace
+          cargo build --release
+
+      - name: Package portable Windows bundle (.zip)
+        shell: pwsh
+        run: |
+          .\scripts\package-windows.ps1 `
+            -Msys2Root "${{ steps.msys2.outputs.msys2-location }}" `
+            -SkipBuild `
+            -OutDir dist\windows `
+            -ZipPath "dist\Brainstorm-${{ steps.meta.outputs.version }}-windows-x64.zip"
+
+      - name: Package Windows installer (.exe)
+        shell: pwsh
+        run: |
+          .\scripts\package-windows-installer.ps1 `
+            -Msys2Root "${{ steps.msys2.outputs.msys2-location }}" `
+            -SkipBundle `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -BundleDir dist\windows `
+            -OutDir dist
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

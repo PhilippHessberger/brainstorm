@@ -12,6 +12,7 @@
 param(
     [string]$Msys2Root = "C:\msys64",
     [string]$OutDir = "dist\windows",
+    [string]$ZipPath = "",
     [switch]$SkipBuild,
     [switch]$RegisterFileAssoc
 )
@@ -182,6 +183,24 @@ public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPt
     [Win32.Shell]::SHChangeNotify(0x08000000, 0x0000, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
 
     Write-Host "==> Registered .brainstorm -> '$BundleExe'"
+}
+
+if ($ZipPath -ne "") {
+    $ResolvedZip = if ([System.IO.Path]::IsPathRooted($ZipPath)) {
+        $ZipPath
+    } else {
+        Join-Path $RepoDir $ZipPath
+    }
+    $ZipParent = Split-Path $ResolvedZip -Parent
+    if ($ZipParent -and -not (Test-Path $ZipParent)) {
+        New-Item -ItemType Directory -Path $ZipParent -Force | Out-Null
+    }
+    if (Test-Path $ResolvedZip) {
+        Remove-Item -Force $ResolvedZip
+    }
+    Write-Host "==> Creating portable ZIP archive: $ResolvedZip"
+    Compress-Archive -Path (Join-Path $TargetDir "*") -DestinationPath $ResolvedZip -CompressionLevel Optimal
+    Write-Host "==> Portable ZIP ready at: $ResolvedZip"
 }
 
 Write-Host "==> Done! Portable bundle ready at: $TargetDir"
