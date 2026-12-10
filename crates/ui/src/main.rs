@@ -704,7 +704,6 @@ fn attach_tile_drag_source(
 
             if let Some(prev) = drag_ctx.active_drag.borrow_mut().take() {
                 drag_ctx.overlay.remove_overlay(&prev.preview);
-                prev.source_widget.remove_css_class("hex-tile-dragging");
                 prev.source_widget.set_opacity(1.0);
             }
 
@@ -725,7 +724,6 @@ fn attach_tile_drag_source(
             }
 
             let preview_w: gtk4::Widget = preview.upcast();
-            preview_w.add_css_class("hex-tile-dragging");
             drag_ctx.overlay.add_overlay(&preview_w);
             w_for_begin.set_opacity(0.35);
 
@@ -770,7 +768,6 @@ fn attach_tile_drag_source(
                 return;
             };
             drag_ctx.overlay.remove_overlay(&state.preview);
-            state.source_widget.remove_css_class("hex-tile-dragging");
             state.source_widget.set_opacity(1.0);
 
             let Some((sx, sy)) = gesture.start_point() else {
@@ -827,7 +824,6 @@ fn attach_tile_drag_source(
         drag.connect_cancel(move |_gesture, _seq| {
             if let Some(state) = drag_ctx.active_drag.borrow_mut().take() {
                 drag_ctx.overlay.remove_overlay(&state.preview);
-                state.source_widget.remove_css_class("hex-tile-dragging");
                 state.source_widget.set_opacity(1.0);
             }
         });

@@ -246,21 +246,6 @@ impl ThemeConfig {
             .hidden-tray {{
                 opacity: 0.65;
             }}
-            @keyframes hex-wiggle {{
-                0% {{ transform: rotate(-2.5deg); }}
-                50% {{ transform: rotate(2.5deg); }}
-                100% {{ transform: rotate(-2.5deg); }}
-            }}
-            .hex-tile-wiggle {{
-                animation: hex-wiggle 0.24s ease-in-out infinite;
-            }}
-            .hex-tile-wiggle-alt {{
-                animation: hex-wiggle 0.24s ease-in-out -0.12s infinite;
-            }}
-            .hex-tile-dragging {{
-                animation: hex-wiggle 0.16s ease-in-out infinite;
-                opacity: 0.85;
-            }}
             .floating-toolbar-editing {{
                 border: 2px dashed {ui_accent};
             }}
@@ -524,9 +509,6 @@ mod tests {
             ".floating-toolbar",
             ".floating-toolbar-banner",
             ".hidden-tray",
-            ".hex-tile-wiggle",
-            ".hex-tile-wiggle-alt",
-            ".hex-tile-dragging",
             ".floating-toolbar-editing",
             ".floating-toolbar .edit-drop-zone",
             ".floating-toolbar .tool-cell",
